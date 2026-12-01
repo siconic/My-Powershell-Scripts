@@ -56,7 +56,10 @@
     .\Rename-DeviceCustom.ps1 -DomainCredential (Get-Credential)
 
 .NOTES
-    Version 1.1
+    Version 1.2
+    1.2 - The entry windows in PowerShell ISE are larger and scale with the
+          display scaling and the resolution of the monitor (they were tiny
+          on high resolution monitors).
     1.1 - New parameter -DomainCredential. On a domain-joined device the
           script asks whether to use a different domain account for the AD
           rename, and asks for user name and password (hidden; in ISE a
@@ -84,53 +87,122 @@ $DefaultNamePatterns = @('^DESKTOP-', '^LAPTOP-', '^WIN-', '^MININT-')
 
 $script:UseDialog = ($Host.Name -eq 'Windows PowerShell ISE Host')
 
-function Show-InputDialog {
+function Get-DialogScale {
+    # Size factor for the ISE windows on the monitor the mouse pointer is on (where CenterScreen
+    # opens the window). The larger of:
+    #   - display scaling (96 DPI = 1.0). ISE is DPI aware, so Windows does not enlarge its windows.
+    #   - monitor resolution compared with 1920x1080, for high resolution monitors set to 100%.
+    $graphics = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    $dpiScale = $graphics.DpiX / 96
+    $graphics.Dispose()
+
+    $screen          = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Control]::MousePosition).Bounds
+    $resolutionScale = [Math]::Min([double]($screen.Width / 1920), [double]($screen.Height / 1080))
+
+    # Sorting instead of [Math]::Max: with an integer argument PowerShell can pick the integer
+    # overload and round the result (2.5 became 2)
+    return [double](@(1.0, [double]$dpiScale, [double]$resolutionScale) | Sort-Object -Descending | Select-Object -First 1)
+}
+
+function New-QuestionForm {
+    # Builds an ISE window: message, one text box per field, OK and Cancel. All sizes are multiplied
+    # by the dialog scale, and the positions follow the real height of the message and the boxes.
+    # Fields: hashtables with Name, Label (optional) and Password (optional, $true = masked box).
+    # Returns the form and its text boxes by name.
     param(
+        [string]$Title,
         [string]$Message,
-        [string]$DefaultText
+        [hashtable[]]$Fields
     )
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
 
+    $scale        = Get-DialogScale
+    $margin       = [int](16 * $scale)
+    $gap          = [int](12 * $scale)
+    $width        = [int](520 * $scale)
+    $labelWidth   = [int](100 * $scale)
+    $buttonWidth  = [int](110 * $scale)
+    $buttonHeight = [int](36 * $scale)
+    $contentWidth = $width - (2 * $margin)
+
     $form = New-Object System.Windows.Forms.Form
-    $form.Text            = 'Rename computer'
+    $form.Text            = $Title
     $form.TopMost         = $true
     $form.StartPosition   = 'CenterScreen'
     $form.FormBorderStyle = 'FixedDialog'
     $form.MinimizeBox     = $false
     $form.MaximizeBox     = $false
-    $form.ClientSize      = New-Object System.Drawing.Size(420, 150)
+    $form.AutoScaleMode   = 'None'
+    # Font size in pixels, so the text grows by the same factor as the window
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', [single](17 * $scale), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
 
-    $label          = New-Object System.Windows.Forms.Label
-    $label.Text     = $Message
-    $label.Location = New-Object System.Drawing.Point(12, 12)
-    $label.Size     = New-Object System.Drawing.Size(396, 60)
-    $form.Controls.Add($label)
+    $messageLabel             = New-Object System.Windows.Forms.Label
+    $messageLabel.Text        = $Message
+    $messageLabel.AutoSize    = $true
+    $messageLabel.MaximumSize = New-Object System.Drawing.Size($contentWidth, 0)
+    $messageLabel.Location    = New-Object System.Drawing.Point($margin, $margin)
+    $form.Controls.Add($messageLabel)
+    $y = $margin + $messageLabel.PreferredHeight + $gap
 
-    $textBox                 = New-Object System.Windows.Forms.TextBox
-    $textBox.Location        = New-Object System.Drawing.Point(12, 76)
-    $textBox.Size            = New-Object System.Drawing.Size(396, 22)
-    $textBox.MaxLength       = 15
-    $textBox.CharacterCasing = 'Upper'
-    $textBox.Text            = $DefaultText
-    $form.Controls.Add($textBox)
+    $boxes = @{}
+    foreach ($field in $Fields) {
+        $boxLeft = $margin
+        if ($field.Label) {
+            $fieldLabel          = New-Object System.Windows.Forms.Label
+            $fieldLabel.Text     = $field.Label
+            $fieldLabel.AutoSize = $true
+            $fieldLabel.Location = New-Object System.Drawing.Point($margin, ($y + [int](3 * $scale)))
+            $form.Controls.Add($fieldLabel)
+            $boxLeft = $margin + $labelWidth
+        }
+        $box          = New-Object System.Windows.Forms.TextBox
+        $box.Location = New-Object System.Drawing.Point($boxLeft, $y)
+        $box.Width    = $width - $margin - $boxLeft
+        if ($field.Password) { $box.UseSystemPasswordChar = $true }
+        $form.Controls.Add($box)
+        $boxes[$field.Name] = $box
+        $y += $box.PreferredHeight + $gap
+    }
+
+    $y += [int](4 * $scale)
+    $cancelLeft = $width - $margin - $buttonWidth
+    $okLeft     = $cancelLeft - $gap - $buttonWidth
 
     $okButton              = New-Object System.Windows.Forms.Button
     $okButton.Text         = 'OK'
-    $okButton.Size         = New-Object System.Drawing.Size(90, 28)
-    $okButton.Location     = New-Object System.Drawing.Point(222, 110)
+    $okButton.Size         = New-Object System.Drawing.Size($buttonWidth, $buttonHeight)
+    $okButton.Location     = New-Object System.Drawing.Point($okLeft, $y)
     $okButton.DialogResult = 'OK'
     $form.Controls.Add($okButton)
 
     $cancelButton              = New-Object System.Windows.Forms.Button
     $cancelButton.Text         = 'Cancel'
-    $cancelButton.Size         = New-Object System.Drawing.Size(90, 28)
-    $cancelButton.Location     = New-Object System.Drawing.Point(318, 110)
+    $cancelButton.Size         = New-Object System.Drawing.Size($buttonWidth, $buttonHeight)
+    $cancelButton.Location     = New-Object System.Drawing.Point($cancelLeft, $y)
     $cancelButton.DialogResult = 'Cancel'
     $form.Controls.Add($cancelButton)
 
     $form.AcceptButton = $okButton
     $form.CancelButton = $cancelButton
+    $form.ClientSize   = New-Object System.Drawing.Size($width, ($y + $buttonHeight + $margin))
+
+    return [PSCustomObject]@{ Form = $form; Boxes = $boxes }
+}
+
+function Show-InputDialog {
+    param(
+        [string]$Message,
+        [string]$DefaultText
+    )
+
+    $window  = New-QuestionForm -Title 'Rename computer' -Message $Message -Fields @(@{ Name = 'Name' })
+    $form    = $window.Form
+    $textBox = $window.Boxes['Name']
+    $textBox.MaxLength       = 15
+    $textBox.CharacterCasing = 'Upper'
+    $textBox.Text            = $DefaultText
+
     $form.Add_Shown({
         $this.Activate()
         $textBox.Focus() | Out-Null
@@ -149,63 +221,16 @@ function Show-CredentialDialog {
     # ISE only. Window with a user name box and a masked password box.
     # Returns @{ UserName; Password (SecureString) }, or $null when the user cancels.
     param([string]$Message)
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
 
-    $form = New-Object System.Windows.Forms.Form
-    $form.Text            = 'Domain account'
-    $form.TopMost         = $true
-    $form.StartPosition   = 'CenterScreen'
-    $form.FormBorderStyle = 'FixedDialog'
-    $form.MinimizeBox     = $false
-    $form.MaximizeBox     = $false
-    $form.ClientSize      = New-Object System.Drawing.Size(420, 190)
+    $fields = @(
+        @{ Name = 'User'; Label = 'User name:' }
+        @{ Name = 'Password'; Label = 'Password:'; Password = $true }
+    )
+    $window      = New-QuestionForm -Title 'Domain account' -Message $Message -Fields $fields
+    $form        = $window.Form
+    $userBox     = $window.Boxes['User']
+    $passwordBox = $window.Boxes['Password']
 
-    $label          = New-Object System.Windows.Forms.Label
-    $label.Text     = $Message
-    $label.Location = New-Object System.Drawing.Point(12, 12)
-    $label.Size     = New-Object System.Drawing.Size(396, 48)
-    $form.Controls.Add($label)
-
-    $userLabel          = New-Object System.Windows.Forms.Label
-    $userLabel.Text     = 'User name:'
-    $userLabel.Location = New-Object System.Drawing.Point(12, 70)
-    $userLabel.Size     = New-Object System.Drawing.Size(80, 22)
-    $form.Controls.Add($userLabel)
-
-    $userBox          = New-Object System.Windows.Forms.TextBox
-    $userBox.Location = New-Object System.Drawing.Point(96, 67)
-    $userBox.Size     = New-Object System.Drawing.Size(312, 22)
-    $form.Controls.Add($userBox)
-
-    $passwordLabel          = New-Object System.Windows.Forms.Label
-    $passwordLabel.Text     = 'Password:'
-    $passwordLabel.Location = New-Object System.Drawing.Point(12, 106)
-    $passwordLabel.Size     = New-Object System.Drawing.Size(80, 22)
-    $form.Controls.Add($passwordLabel)
-
-    $passwordBox                       = New-Object System.Windows.Forms.TextBox
-    $passwordBox.Location              = New-Object System.Drawing.Point(96, 103)
-    $passwordBox.Size                  = New-Object System.Drawing.Size(312, 22)
-    $passwordBox.UseSystemPasswordChar = $true
-    $form.Controls.Add($passwordBox)
-
-    $okButton              = New-Object System.Windows.Forms.Button
-    $okButton.Text         = 'OK'
-    $okButton.Size         = New-Object System.Drawing.Size(90, 28)
-    $okButton.Location     = New-Object System.Drawing.Point(222, 148)
-    $okButton.DialogResult = 'OK'
-    $form.Controls.Add($okButton)
-
-    $cancelButton              = New-Object System.Windows.Forms.Button
-    $cancelButton.Text         = 'Cancel'
-    $cancelButton.Size         = New-Object System.Drawing.Size(90, 28)
-    $cancelButton.Location     = New-Object System.Drawing.Point(318, 148)
-    $cancelButton.DialogResult = 'Cancel'
-    $form.Controls.Add($cancelButton)
-
-    $form.AcceptButton = $okButton
-    $form.CancelButton = $cancelButton
     $form.Add_Shown({
         $this.Activate()
         $userBox.Focus() | Out-Null
