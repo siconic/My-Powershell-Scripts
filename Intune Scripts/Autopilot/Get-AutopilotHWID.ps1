@@ -84,7 +84,10 @@
     powershell.exe -ExecutionPolicy Bypass -File D:\Get-AutopilotHWID.ps1
 
 .NOTES
-    Version 3.0
+    Version 3.1
+    3.1 - The question windows in PowerShell ISE are larger and scale with the
+          display scaling and the resolution of the monitor (they were tiny
+          on high resolution monitors).
     3.0 - New first question with three choices: Single CSV, Bulk CSV,
           Online import. Online import uploads the device to Intune through
           Microsoft Graph, with Set-MgGraphOption -DisableLoginByWAM $true.
@@ -125,7 +128,26 @@ $ErrorActionPreference = 'Stop'
 
 $script:UseDialog = ($Host.Name -eq 'Windows PowerShell ISE Host')
 
+function Get-DialogScale {
+    # Size factor for the ISE windows on the monitor the mouse pointer is on (where CenterScreen
+    # opens the window). The larger of:
+    #   - display scaling (96 DPI = 1.0). ISE is DPI aware, so Windows does not enlarge its windows.
+    #   - monitor resolution compared with 1920x1080, for high resolution monitors set to 100%.
+    $graphics = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    $dpiScale = $graphics.DpiX / 96
+    $graphics.Dispose()
+
+    $screen          = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Control]::MousePosition).Bounds
+    $resolutionScale = [Math]::Min([double]($screen.Width / 1920), [double]($screen.Height / 1080))
+
+    # Sorting instead of [Math]::Max: with an integer argument PowerShell can pick the integer
+    # overload and round the result (2.5 became 2)
+    return [double](@(1.0, [double]$dpiScale, [double]$resolutionScale) | Sort-Object -Descending | Select-Object -First 1)
+}
+
 function Show-QuestionDialog {
+    # All sizes are multiplied by the dialog scale, and the positions follow the real height of
+    # the message.
     param(
         [string]$Message,
         [string[]]$Choices,
@@ -134,6 +156,14 @@ function Show-QuestionDialog {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
 
+    $scale        = Get-DialogScale
+    $margin       = [int](16 * $scale)
+    $gap          = [int](12 * $scale)
+    $width        = [int](520 * $scale)
+    $buttonWidth  = [int](140 * $scale)
+    $buttonHeight = [int](36 * $scale)
+    $contentWidth = $width - (2 * $margin)
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text            = 'Autopilot HWID'
     $form.TopMost         = $true
@@ -141,31 +171,36 @@ function Show-QuestionDialog {
     $form.FormBorderStyle = 'FixedDialog'
     $form.MinimizeBox     = $false
     $form.MaximizeBox     = $false
-    $form.ClientSize      = New-Object System.Drawing.Size(420, 140)
+    $form.AutoScaleMode   = 'None'
+    # Font size in pixels, so the text grows by the same factor as the window
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', [single](17 * $scale), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
 
-    $label          = New-Object System.Windows.Forms.Label
-    $label.Text     = $Message
-    $label.Location = New-Object System.Drawing.Point(12, 12)
-    $label.Size     = New-Object System.Drawing.Size(396, 54)
+    $label             = New-Object System.Windows.Forms.Label
+    $label.Text        = $Message
+    $label.AutoSize    = $true
+    $label.MaximumSize = New-Object System.Drawing.Size($contentWidth, 0)
+    $label.Location    = New-Object System.Drawing.Point($margin, $margin)
     $form.Controls.Add($label)
+    $y = $margin + $label.PreferredHeight + $gap
 
     $textBox = $null
     if ($TextInput) {
         $textBox          = New-Object System.Windows.Forms.TextBox
-        $textBox.Location = New-Object System.Drawing.Point(12, 68)
-        $textBox.Size     = New-Object System.Drawing.Size(396, 22)
+        $textBox.Location = New-Object System.Drawing.Point($margin, $y)
+        $textBox.Width    = $contentWidth
         $form.Controls.Add($textBox)
+        $y += $textBox.PreferredHeight + $gap
         $Choices = @('OK')
     }
+    $y += [int](4 * $scale)
 
     # Buttons, right-aligned. Each button stores its text in the form's Tag.
-    $buttonWidth = 120
-    $x = 420 - 12 - ($Choices.Count * ($buttonWidth + 8)) + 8
+    $x = $width - $margin - ($Choices.Count * ($buttonWidth + $gap)) + $gap
     foreach ($choice in $Choices) {
         $button          = New-Object System.Windows.Forms.Button
         $button.Text     = $choice
-        $button.Size     = New-Object System.Drawing.Size($buttonWidth, 28)
-        $button.Location = New-Object System.Drawing.Point($x, 100)
+        $button.Size     = New-Object System.Drawing.Size($buttonWidth, $buttonHeight)
+        $button.Location = New-Object System.Drawing.Point($x, $y)
         $button.Add_Click({
             $parentForm     = $this.FindForm()
             $parentForm.Tag = $this.Text
@@ -173,8 +208,9 @@ function Show-QuestionDialog {
         })
         $form.Controls.Add($button)
         if ($TextInput) { $form.AcceptButton = $button }
-        $x += $buttonWidth + 8
+        $x += $buttonWidth + $gap
     }
+    $form.ClientSize = New-Object System.Drawing.Size($width, ($y + $buttonHeight + $margin))
 
     $form.Add_Shown({ $this.Activate() })
     [void]$form.ShowDialog()
