@@ -1,0 +1,6 @@
+# Local virtual environment
+.venv/
+__pycache__/
+
+# Database and secret key (accounts, wish lists, admin passwords)
+instance/

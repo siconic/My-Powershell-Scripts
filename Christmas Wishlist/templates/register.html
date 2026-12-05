@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Sign up - Christmas Wish List{% endblock %}
+{% block content %}
+<section class="auth">
+  <h1>Start your wish list</h1>
+  {% if not is_open %}
+    <div class="card">
+      <p>Sign-ups are closed right now. If you already have an account, <a href="{{ url_for('login') }}">log in here</a>.</p>
+    </div>
+  {% else %}
+    <noscript><div class="flash flash-error">Please turn on JavaScript to sign up. It helps us keep bots out.</div></noscript>
+    <form method="post" class="card form" data-nonce="{{ ft.nonce }}" autocomplete="on">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="form_token" value="{{ ft.token }}">
+      <input type="hidden" name="js_check" value="">
+
+      <div class="hp" aria-hidden="true">
+        <label for="website">Leave this field empty</label>
+        <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
+      </div>
+
+      <label for="display_name">Your name <span class="hint">shown on your list</span></label>
+      <input type="text" id="display_name" name="display_name" maxlength="40" required value="{{ form.display_name }}" autocomplete="name">
+
+      <label for="username">Username <span class="hint">for logging in</span></label>
+      <input type="text" id="username" name="username" minlength="3" maxlength="30" pattern="[A-Za-z0-9_.\-]{3,30}" required value="{{ form.username }}" autocomplete="username">
+
+      <label for="password">Password <span class="hint">8 or more characters</span></label>
+      <input type="password" id="password" name="password" minlength="8" maxlength="128" required autocomplete="new-password">
+
+      <label for="confirm">Password again</label>
+      <input type="password" id="confirm" name="confirm" minlength="8" maxlength="128" required autocomplete="new-password">
+
+      <div class="question">
+        <label for="answer">{{ ft.question }}</label>
+        <input type="text" id="answer" name="answer" inputmode="numeric" maxlength="3" required autocomplete="off">
+      </div>
+
+      <button type="submit" class="btn btn-block">Create my list</button>
+      <p class="form-foot">Already have a list? <a href="{{ url_for('login') }}">Log in</a></p>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

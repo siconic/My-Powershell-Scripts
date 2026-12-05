@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Log in - Christmas Wish List{% endblock %}
+{% block content %}
+<section class="auth">
+  <h1>Welcome back</h1>
+  <form method="post" class="card form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="hp" aria-hidden="true">
+      <label for="website">Leave this field empty</label>
+      <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
+    </div>
+
+    <label for="username">Username</label>
+    <input type="text" id="username" name="username" required value="{{ username }}" autocomplete="username" autofocus>
+
+    <label for="password">Password</label>
+    <input type="password" id="password" name="password" required autocomplete="current-password">
+
+    <button type="submit" class="btn btn-block">Log in</button>
+    <p class="form-foot">New here? <a href="{{ url_for('register') }}">Start a wish list</a></p>
+  </form>
+</section>
+{% endblock %}

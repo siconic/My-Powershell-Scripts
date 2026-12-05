@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}Admin - Christmas Wish List{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Admin portal</h1>
+</div>
+
+<section class="stats">
+  <div class="card stat"><span class="stat-num">{{ stats.users }}</span><span class="stat-label">accounts</span></div>
+  <div class="card stat"><span class="stat-num">{{ stats.wishes }}</span><span class="stat-label">wishes</span></div>
+  <div class="card stat"><span class="stat-num">{{ stats.bots_week }}</span><span class="stat-label">bots blocked (7 days)</span></div>
+</section>
+
+<section class="card">
+  <div class="row-between">
+    <div>
+      <h2>Sign-ups are {{ "open" if is_open else "closed" }}</h2>
+      <p class="muted">{{ "Anyone can create an account." if is_open else "Nobody can create an account. Existing users can still log in." }}</p>
+    </div>
+    <form method="post" action="{{ url_for('admin_registration') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="open" value="{{ '0' if is_open else '1' }}">
+      <button type="submit" class="btn {{ 'btn-ghost' if is_open else '' }}">{{ "Close sign-ups" if is_open else "Open sign-ups" }}</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <div class="row-between">
+    <h2>Accounts</h2>
+    <input type="search" class="filter" data-filter="users-table" placeholder="Filter accounts" aria-label="Filter accounts">
+  </div>
+  <div class="table-wrap">
+    <table id="users-table">
+      <thead>
+        <tr><th>User</th><th>Wishes</th><th>Joined</th><th>Last login</th><th>Sign-up address</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+          <tr>
+            <td>
+              <strong>{{ u.display_name }}</strong>
+              <span class="muted small">@{{ u.username }}</span>
+              {% if u.is_admin %}<span class="badge">admin</span>{% endif %}
+            </td>
+            <td><a href="{{ url_for('view_list', token=u.share_token) }}" target="_blank" rel="noopener">{{ u.item_count }}</a></td>
+            <td>{{ u.created_at|nicedate }}</td>
+            <td>{{ u.last_login_at|nicedate }}</td>
+            <td class="small">{{ u.created_ip or "-" }}</td>
+            <td class="right">
+              {% if not u.is_admin %}
+                <form method="post" action="{{ url_for('admin_delete_user', user_id=u.id) }}"
+                      data-confirm="Delete {{ u.username }} and their whole wish list? This can't be undone.">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="btn btn-danger btn-small">Delete</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <div class="row-between">
+    <div>
+      <h2>Bot trap log</h2>
+      <p class="muted">Sign-up and login attempts that tripped a trap. Newest first.</p>
+    </div>
+    {% if events %}
+      <form method="post" action="{{ url_for('admin_clear_bot_log') }}" data-confirm="Clear the whole bot trap log?">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-ghost btn-small">Clear log</button>
+      </form>
+    {% endif %}
+  </div>
+  {% if events %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>When</th><th>Form</th><th>Trap</th><th>Username tried</th><th>Address</th></tr></thead>
+        <tbody>
+          {% for e in events %}
+            <tr>
+              <td class="nowrap">{{ e.created_at|nicedate(true) }}</td>
+              <td>{{ e.form }}</td>
+              <td>{{ e.reason }}</td>
+              <td>{{ e.username or "-" }}</td>
+              <td class="small" title="{{ e.user_agent }}">{{ e.ip }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="muted">No bots caught yet.</p>
+  {% endif %}
+</section>
+{% endblock %}
