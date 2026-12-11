@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<DefaultAssociations>
+  <Association Identifier=".jnlp" ProgId="JNLPFile" ApplicationName="Java(TM) Web Start Launcher" />
+  <Association Identifier=".jsp" ProgId="JNLPFile" ApplicationName="Java(TM) Web Start Launcher" />
+</DefaultAssociations>
