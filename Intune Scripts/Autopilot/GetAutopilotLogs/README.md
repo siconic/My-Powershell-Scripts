@@ -34,6 +34,8 @@ At the top of the script:
 
 | Folder or file | Contents |
 |---|---|
+| `Transcript.txt` | Everything shown in the PowerShell window, including warnings and errors |
+| `NotFound.txt` | Items looked for but not present on this device (registry keys, event logs, 802.1X) |
 | `CollectionInfo.txt` | Who ran it, the signed-in user, local and UTC time, time zone, last boot |
 | `dsregcmd-status.txt` | `dsregcmd /status` as the admin running the script |
 | `User\` | `dsregcmd /status` and `whoami /all` as the **signed-in user** |
@@ -46,7 +48,7 @@ At the top of the script:
 | `IntuneManagementExtension\` | All IME logs (Win32 apps, Remediations) |
 | `Network\` | `ipconfig /all`, WinHTTP proxy, DC locator, secure channel, network profiles, endpoint tests |
 | `CitrixVPN\Network\` | Adapters, adapter bindings (shows filter drivers such as Citrix DNE), interface metrics, IP configuration, routes, ARP, DNS servers, NRPT (split DNS), DNS resolution tests, wired 802.1X, Windows Filtering Platform state and filters |
-| `CitrixVPN\Citrix\` | Citrix Secure Access installed versions, services, drivers, registry (`HKLM\SOFTWARE\Citrix` and policies), log folders from Program Files, ProgramData and the signed-in user's profile, installer logs from `C:\Windows\Temp` |
+| `CitrixVPN\Citrix\` | Citrix Secure Access installed versions, services, drivers, registry (`HKLM\SOFTWARE\Citrix` and policies), log folders from Program Files, ProgramData and every user profile (including defaultuser0 and SYSTEM), installer logs from `C:\Windows\Temp` |
 | `CitrixVPN\` | Windows built-in VPN connections and the all-users phonebook (`rasphone.pbk`) |
 | `Registry\` | Enrollments, Autopilot, OOBE, setup state, IME, MDM device policies, HybridJoinWait |
 | `AutopilotProfile\` | Autopilot profile JSON files |
@@ -93,3 +95,6 @@ At the top of the script:
   none exist.
 - If no user is signed in, the user-context step and the user `gpresult` are
   skipped, and `User\NO-USER.txt` is written.
+- It can be run from **Shift+F10** on the Autopilot/ESP screen. That session
+  belongs to the temporary account `defaultuser0`, which the script treats as
+  no user.

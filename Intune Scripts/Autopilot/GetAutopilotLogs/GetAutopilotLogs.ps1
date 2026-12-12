@@ -65,6 +65,30 @@ $OutputRoot = "C:\Temp\AutopilotCollection_$Timestamp"
 
 New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
 
+# Record everything shown in this window (including warnings and errors) into the collection.
+try { Start-Transcript -Path (Join-Path $OutputRoot "Transcript.txt") -Force | Out-Null } catch { }
+
+# Lists items that were looked for but are not on this device (instead of showing warnings).
+$NotFoundFile = Join-Path $OutputRoot "NotFound.txt"
+function Add-NotFound
+{
+    param([string]$Item)
+    "$(Get-Date -Format 'HH:mm:ss')  $Item" | Out-File -FilePath $NotFoundFile -Append
+}
+
+function Export-RegKey
+{
+    # Exports a registry key if it exists. Missing keys are listed in NotFound.txt.
+    param([string]$Key, [string]$File)
+    if (-not (Test-Path "Registry::$Key"))
+    {
+        Add-NotFound "Registry key: $Key"
+        return
+    }
+    reg export $Key $File /y 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Registry export failed: $Key (exit code $LASTEXITCODE)" }
+}
+
 Write-Host "Collecting Autopilot diagnostics..." -ForegroundColor Green
 
 function New-SubFolder
@@ -109,6 +133,15 @@ if (-not $SignedInUser)
     }
 }
 
+# During Autopilot / OOBE (for example Shift+F10 on the ESP screen) the session belongs to the
+# temporary account defaultuser0. It is not a real user, so the user-context steps are skipped.
+$DuringOobe = $false
+if ($SignedInUser -match '\\defaultuser\d*$')
+{
+    $DuringOobe   = $true
+    $SignedInUser = $null
+}
+
 # =====================================================================
 # Collection Info
 # =====================================================================
@@ -121,7 +154,7 @@ $Now = Get-Date
     "Computer          : $env:COMPUTERNAME"
     "AD domain         : $Domain"
     "Run by (admin)    : $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
-    "Signed-in user    : $(if ($SignedInUser) { $SignedInUser } else { 'NONE DETECTED' })"
+    "Signed-in user    : $(if ($SignedInUser) { $SignedInUser } elseif ($DuringOobe) { 'NONE (collected during OOBE/ESP as defaultuser0)' } else { 'NONE DETECTED' })"
     "Last boot         : $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime)"
 ) | Out-File (Join-Path $OutputRoot "CollectionInfo.txt")
 
@@ -183,8 +216,17 @@ if ($SignedInUser)
 }
 else
 {
-    Write-Warning "No signed-in user found. Skipping user-context collection."
-    "No signed-in user was found when the script ran." | Out-File (Join-Path $UserFolder "NO-USER.txt")
+    if ($DuringOobe)
+    {
+        Write-Host "Running during OOBE/ESP (defaultuser0). Skipping user-context collection."
+        "Collected during OOBE/ESP as defaultuser0. No real user was signed in, so user-context items were skipped." |
+            Out-File (Join-Path $UserFolder "NO-USER.txt")
+    }
+    else
+    {
+        Write-Warning "No signed-in user found. Skipping user-context collection."
+        "No signed-in user was found when the script ran." | Out-File (Join-Path $UserFolder "NO-USER.txt")
+    }
 }
 
 # =====================================================================
@@ -217,6 +259,13 @@ $EventLogs = @(
 foreach ($Evt in $EventLogs)
 {
     $File = Join-Path $LogsFolder "$($Evt.Name).evtx"
+
+    # Some logs do not exist on every Windows build. List those in NotFound.txt instead of warning.
+    if (-not (Get-WinEvent -ListLog $Evt.Log -ErrorAction SilentlyContinue))
+    {
+        Add-NotFound "Event log: $($Evt.Log)"
+        continue
+    }
 
     wevtutil epl $Evt.Log $File /ow:true 2>$null
 
@@ -366,10 +415,7 @@ $RegistryExports = [ordered]@{
 
 foreach ($Item in $RegistryExports.GetEnumerator())
 {
-    reg export $Item.Value (Join-Path $RegFolder $Item.Key) /y 2>&1 | Out-Null
-
-    # try/catch does not catch failures of .exe tools, so check the exit code.
-    if ($LASTEXITCODE -ne 0) { Write-Warning "Not found or failed: $($Item.Value)" }
+    Export-RegKey -Key $Item.Value -File (Join-Path $RegFolder $Item.Key)
 }
 
 # =====================================================================
@@ -486,8 +532,16 @@ Get-DnsClientNrptPolicy -ErrorAction SilentlyContinue |
     }
 } | Out-File (Join-Path $NetDetail "dns-resolution-tests.txt") -Width 4096
 
-Invoke-ToFile (Join-Path $NetDetail "wired-8021x-interfaces.txt") { netsh lan show interfaces }
-Invoke-ToFile (Join-Path $NetDetail "wired-8021x-profiles.txt")   { netsh lan show profiles }
+# Wired 802.1X details are only available when the Wired AutoConfig service is running.
+if ((Get-Service dot3svc -ErrorAction SilentlyContinue).Status -eq 'Running')
+{
+    Invoke-ToFile (Join-Path $NetDetail "wired-8021x-interfaces.txt") { netsh lan show interfaces }
+    Invoke-ToFile (Join-Path $NetDetail "wired-8021x-profiles.txt")   { netsh lan show profiles }
+}
+else
+{
+    Add-NotFound "Wired 802.1X: Wired AutoConfig service (dot3svc) is not running, so 802.1X is not in use"
+}
 
 # Windows Filtering Platform filters. Citrix Always On uses WFP filters to block
 # traffic when the VPN is not connected, so this shows whether traffic is being blocked.
@@ -534,8 +588,7 @@ $CitrixRegExports = [ordered]@{
 }
 foreach ($Item in $CitrixRegExports.GetEnumerator())
 {
-    reg export $Item.Value (Join-Path $CitrixFolder $Item.Key) /y 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Warning "Not found or failed: $($Item.Value)" }
+    Export-RegKey -Key $Item.Value -File (Join-Path $CitrixFolder $Item.Key)
 }
 
 # Log folders (device-wide)
@@ -550,18 +603,16 @@ foreach ($Src in $CitrixLogSources.GetEnumerator())
     if (Copy-LogFiles -Source $Src.Value -Destination (Join-Path $CitrixFolder "Logs\$($Src.Key)")) { $FoundCitrixLogs = $true }
 }
 
-# Log folders in the signed-in user's profile (the user tunnel and plug-in log there)
-if ($SignedInUser)
+# Log folders in every user profile, including defaultuser0 (Autopilot/OOBE) and the
+# SYSTEM profile, because the Citrix plug-in and services log under the account they run as.
+$ProfilePaths = @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.LocalPath } | ForEach-Object { $_.LocalPath })
+foreach ($ProfilePath in $ProfilePaths)
 {
-    $UserSid = $null
-    try { $UserSid = ([Security.Principal.NTAccount]$SignedInUser).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
-    $ProfilePath = if ($UserSid) { (Get-CimInstance Win32_UserProfile -Filter "SID='$UserSid'" -ErrorAction SilentlyContinue).LocalPath }
-    if ($ProfilePath)
+    $ProfileName = Split-Path $ProfilePath -Leaf
+    foreach ($Sub in @('AppData\Local\Citrix', 'AppData\Roaming\Citrix', 'AppData\LocalLow\Citrix'))
     {
-        foreach ($Sub in @('AppData\Local\Citrix', 'AppData\Roaming\Citrix', 'AppData\LocalLow\Citrix'))
-        {
-            if (Copy-LogFiles -Source (Join-Path $ProfilePath $Sub) -Destination (Join-Path $CitrixFolder "Logs\User-$($Sub -replace '\\','-')")) { $FoundCitrixLogs = $true }
-        }
+        $Dest = Join-Path $CitrixFolder "Logs\Profile-$ProfileName-$($Sub -replace '\\','-')"
+        if (Copy-LogFiles -Source (Join-Path $ProfilePath $Sub) -Destination $Dest) { $FoundCitrixLogs = $true }
     }
 }
 
@@ -634,6 +685,9 @@ Invoke-ToFile (Join-Path $OutputRoot "LocalAdministrators.txt") { net localgroup
 $ZipFile = "$OutputRoot.zip"
 
 Write-Host "Creating ZIP archive..."
+
+# Stop the transcript so Transcript.txt is complete and not locked when it is zipped.
+try { Stop-Transcript | Out-Null } catch { }
 
 Compress-Archive `
     -Path "$OutputRoot\*" `
