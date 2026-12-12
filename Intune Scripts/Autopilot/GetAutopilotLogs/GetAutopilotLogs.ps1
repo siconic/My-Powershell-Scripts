@@ -14,7 +14,13 @@
     - dsregcmd-status.txt         dsregcmd as the admin running this script
     - User\                       dsregcmd and whoami as the SIGNED-IN USER (PRT state)
     - EventLogs\                  Autopilot, MDM, device registration, AAD, Group Policy,
-                                  User Profile, Shell-Core, network, Task Scheduler, System, Application
+                                  User Profile, Shell-Core, network, Task Scheduler, System, Application,
+                                  DHCP, wired 802.1X, NCSI, Windows VPN client
+    - CitrixVPN\Network\          Adapters, filter bindings, interface metrics, IP config, routes, ARP,
+                                  DNS servers, NRPT, DNS tests, 802.1X, WFP filters
+    - CitrixVPN\Citrix\           Citrix Secure Access versions, services, drivers, registry,
+                                  device and user log folders, installer logs
+    - CitrixVPN\                  Windows built-in VPN profiles
     - EventLogs\Security-Logons   Filtered sign-in, sign-out, lock and unlock events + readable CSV
     - GroupPolicy\                gpresult for computer and signed-in user
     - MDMDiag\                    MDMDiagReport.html and related files
@@ -38,6 +44,7 @@
 
 $OrgName          = 'COMPANY'  # Registry folder used by Wait-HybridJoin (HKLM\SOFTWARE\<OrgName>\HybridJoinWait).
 $SecurityDaysBack = 7        # How many days of sign-in events to export from the Security log.
+$MaxLogFileMB     = 50       # Citrix and VPN log files larger than this are skipped.
 
 $EndpointsToTest = @(
     'login.microsoftonline.com'
@@ -198,6 +205,11 @@ $EventLogs = @(
     @{ Name = "WLAN-AutoConfig";        Log = "Microsoft-Windows-WLAN-AutoConfig/Operational" }                                  # NEW
     @{ Name = "NetworkProfile";         Log = "Microsoft-Windows-NetworkProfile/Operational" }                                   # NEW
     @{ Name = "TaskScheduler";          Log = "Microsoft-Windows-TaskScheduler/Operational" }                                    # NEW (off by default)
+    @{ Name = "Dhcp-Admin";             Log = "Microsoft-Windows-Dhcp-Client/Admin" }                                            # VPN/network: DHCP failures
+    @{ Name = "Dhcp-Operational";       Log = "Microsoft-Windows-Dhcp-Client/Operational" }                                      # VPN/network
+    @{ Name = "Wired-AutoConfig";       Log = "Microsoft-Windows-Wired-AutoConfig/Operational" }                                 # VPN/network: wired 802.1X
+    @{ Name = "NCSI";                   Log = "Microsoft-Windows-NCSI/Operational" }                                             # VPN/network: internet detection
+    @{ Name = "VPN-Client";             Log = "Microsoft-Windows-VPN-Client/Operational" }                                       # VPN/network: Windows VPN client
     @{ Name = "System";                 Log = "System" }                                                                         # NEW
     @{ Name = "Application";            Log = "Application" }                                                                    # NEW
 )
@@ -404,6 +416,168 @@ $EndpointsToTest | ForEach-Object {
         Port443Open = $R.TcpTestSucceeded
     }
 } | Format-Table -AutoSize | Out-File (Join-Path $NetFolder "endpoint-tests.txt") -Width 4096
+
+# =====================================================================
+# Citrix and VPN
+# Network adapters, bindings and filters, routes, DNS, Windows VPN profiles,
+# and Citrix Secure Access logs, registry, services and network filter rules.
+# =====================================================================
+
+Write-Host "Collecting Citrix and VPN information..."
+
+$VpnFolder = New-SubFolder "CitrixVPN"
+
+function Copy-LogFiles
+{
+    # Copies log-type files from a folder (recursively), skipping very large files.
+    param([string]$Source, [string]$Destination, [string[]]$Include = @('*.log', '*.txt', '*.xml', '*.etl', '*.json', '*.ini'))
+    if (-not (Test-Path $Source)) { return $false }
+    Get-ChildItem -Path $Source -Recurse -File -Include $Include -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -le ($MaxLogFileMB * 1MB) } |
+        ForEach-Object {
+            $Relative = $_.FullName.Substring($Source.TrimEnd('\').Length).TrimStart('\')
+            $Target   = Join-Path $Destination $Relative
+            New-Item -ItemType Directory -Path (Split-Path $Target -Parent) -Force | Out-Null
+            Copy-Item -Path $_.FullName -Destination $Target -Force -ErrorAction SilentlyContinue
+        }
+    return $true
+}
+
+# --- Adapters, bindings, IP configuration, routes, DNS ---
+$NetDetail = New-SubFolder "CitrixVPN\Network"
+
+Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
+    Select-Object Name, InterfaceDescription, ifIndex, Status, MediaConnectionState, LinkSpeed, MacAddress, DriverVersion, Hidden |
+    Format-Table -AutoSize | Out-File (Join-Path $NetDetail "adapters.txt") -Width 4096
+
+# Shows which filter drivers (for example Citrix DNE) are bound to each adapter.
+Get-NetAdapterBinding -AllBindings -IncludeHidden -ErrorAction SilentlyContinue |
+    Sort-Object Name, DisplayName |
+    Select-Object Name, DisplayName, ComponentID, Enabled |
+    Format-Table -AutoSize | Out-File (Join-Path $NetDetail "adapter-bindings.txt") -Width 4096
+
+# Interface metrics decide which adapter (Ethernet or VPN) Windows prefers.
+Get-NetIPInterface -ErrorAction SilentlyContinue |
+    Sort-Object AddressFamily, InterfaceMetric |
+    Select-Object InterfaceAlias, InterfaceIndex, AddressFamily, InterfaceMetric, AutomaticMetric, Dhcp, ConnectionState |
+    Format-Table -AutoSize | Out-File (Join-Path $NetDetail "ip-interface-metrics.txt") -Width 4096
+
+Get-NetIPConfiguration -All -Detailed -ErrorAction SilentlyContinue |
+    Out-File (Join-Path $NetDetail "ip-configuration.txt") -Width 4096
+
+Invoke-ToFile (Join-Path $NetDetail "route-print.txt") { route print }
+Invoke-ToFile (Join-Path $NetDetail "arp.txt")         { arp -a }
+
+Get-DnsClientServerAddress -ErrorAction SilentlyContinue |
+    Select-Object InterfaceAlias, InterfaceIndex, AddressFamily, ServerAddresses |
+    Format-Table -AutoSize | Out-File (Join-Path $NetDetail "dns-servers.txt") -Width 4096
+
+# NRPT: per-namespace DNS rules used by VPN clients for split DNS.
+Get-DnsClientNrptPolicy -ErrorAction SilentlyContinue |
+    Out-File (Join-Path $NetDetail "dns-nrpt-policy.txt") -Width 4096
+
+# DNS test for the AD domain and the Intune service, showing which server answered.
+& {
+    foreach ($Name in @($Domain, 'manage.microsoft.com', 'login.microsoftonline.com'))
+    {
+        "=== $Name ==="
+        try { Resolve-DnsName $Name -ErrorAction Stop | Format-Table -AutoSize | Out-String -Width 4096 }
+        catch { "FAILED: $($_.Exception.Message)" }
+    }
+} | Out-File (Join-Path $NetDetail "dns-resolution-tests.txt") -Width 4096
+
+Invoke-ToFile (Join-Path $NetDetail "wired-8021x-interfaces.txt") { netsh lan show interfaces }
+Invoke-ToFile (Join-Path $NetDetail "wired-8021x-profiles.txt")   { netsh lan show profiles }
+
+# Windows Filtering Platform filters. Citrix Always On uses WFP filters to block
+# traffic when the VPN is not connected, so this shows whether traffic is being blocked.
+Invoke-ToFile (Join-Path $NetDetail "wfp-state-info.txt") { netsh wfp show state file="$NetDetail\wfp-state.xml" }
+Invoke-ToFile (Join-Path $NetDetail "wfp-filters-info.txt") { netsh wfp show filters file="$NetDetail\wfp-filters.xml" }
+
+# --- Windows built-in VPN profiles ---
+& {
+    "=== Device (all users) VPN connections ==="
+    Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue | Format-List | Out-String -Width 4096
+    "=== Current account VPN connections ==="
+    Get-VpnConnection -ErrorAction SilentlyContinue | Format-List | Out-String -Width 4096
+} | Out-File (Join-Path $VpnFolder "Windows-VPN-Connections.txt") -Width 4096
+
+$Pbk = "$env:ProgramData\Microsoft\Network\Connections\Pbk\rasphone.pbk"
+if (Test-Path $Pbk) { Copy-Item $Pbk (Join-Path $VpnFolder "rasphone-allusers.pbk") -Force }
+
+# --- Citrix Secure Access ---
+$CitrixFolder = New-SubFolder "CitrixVPN\Citrix"
+
+# Installed version
+Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                       'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match 'Citrix|Secure Access|Endpoint Analysis' } |
+    Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
+    Format-Table -AutoSize | Out-File (Join-Path $CitrixFolder "installed-versions.txt") -Width 4096
+
+# Services and network drivers (Secure Access, Always On, Device Posture, DNE filter, callout driver, virtual adapter)
+Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match 'ctx|cag|dne|nsv' -or $_.DisplayName -match 'Citrix|DNE' } |
+    Select-Object Name, DisplayName, State, StartMode, PathName |
+    Format-Table -AutoSize | Out-File (Join-Path $CitrixFolder "drivers.txt") -Width 4096
+
+Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match 'Citrix' -or $_.PathName -match 'Citrix' } |
+    Select-Object Name, DisplayName, State, StartMode, StartName, PathName |
+    Format-Table -AutoSize | Out-File (Join-Path $CitrixFolder "services.txt") -Width 4096
+
+# Registry (client settings, Always On configuration, Citrix policies)
+$CitrixRegExports = [ordered]@{
+    "Citrix.reg"            = "HKLM\SOFTWARE\Citrix"
+    "Citrix-WOW6432.reg"    = "HKLM\SOFTWARE\WOW6432Node\Citrix"
+    "Citrix-Policies.reg"   = "HKLM\SOFTWARE\Policies\Citrix"
+}
+foreach ($Item in $CitrixRegExports.GetEnumerator())
+{
+    reg export $Item.Value (Join-Path $CitrixFolder $Item.Key) /y 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Not found or failed: $($Item.Value)" }
+}
+
+# Log folders (device-wide)
+$CitrixLogSources = [ordered]@{
+    "ProgramFiles-SecureAccessClient" = "$env:ProgramFiles\Citrix\Secure Access Client\logs"
+    "ProgramFilesX86-SecureAccess"    = "${env:ProgramFiles(x86)}\Citrix\Secure Access Client\logs"
+    "ProgramData-Citrix"              = "$env:ProgramData\Citrix"
+}
+$FoundCitrixLogs = $false
+foreach ($Src in $CitrixLogSources.GetEnumerator())
+{
+    if (Copy-LogFiles -Source $Src.Value -Destination (Join-Path $CitrixFolder "Logs\$($Src.Key)")) { $FoundCitrixLogs = $true }
+}
+
+# Log folders in the signed-in user's profile (the user tunnel and plug-in log there)
+if ($SignedInUser)
+{
+    $UserSid = $null
+    try { $UserSid = ([Security.Principal.NTAccount]$SignedInUser).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+    $ProfilePath = if ($UserSid) { (Get-CimInstance Win32_UserProfile -Filter "SID='$UserSid'" -ErrorAction SilentlyContinue).LocalPath }
+    if ($ProfilePath)
+    {
+        foreach ($Sub in @('AppData\Local\Citrix', 'AppData\Roaming\Citrix', 'AppData\LocalLow\Citrix'))
+        {
+            if (Copy-LogFiles -Source (Join-Path $ProfilePath $Sub) -Destination (Join-Path $CitrixFolder "Logs\User-$($Sub -replace '\\','-')")) { $FoundCitrixLogs = $true }
+        }
+    }
+}
+
+# Installer logs left in the Windows temp folder by the Win32 app installs
+Get-ChildItem -Path "$env:SystemRoot\Temp" -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match 'citrix|nsepa|agee|secure.?access|epa' -and $_.Length -le ($MaxLogFileMB * 1MB) } |
+    ForEach-Object {
+        $Dest = New-SubFolder "CitrixVPN\Citrix\InstallerLogs"
+        Copy-Item $_.FullName $Dest -Force -ErrorAction SilentlyContinue
+    }
+
+if (-not $FoundCitrixLogs)
+{
+    "No Citrix log folders were found. Citrix Secure Access may not be installed on this device." |
+        Out-File (Join-Path $CitrixFolder "NO-CITRIX-LOGS.txt")
+}
 
 # =====================================================================
 # Device Information

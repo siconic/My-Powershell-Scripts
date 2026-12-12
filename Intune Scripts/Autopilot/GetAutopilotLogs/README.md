@@ -27,6 +27,7 @@ At the top of the script:
 |---|---|---|
 | `$OrgName` | `COMPANY` | Organization registry folder. `HKLM\SOFTWARE\<OrgName>\HybridJoinWait` is exported as `Registry\HybridJoinWait.reg` if it exists (a warning is shown if it does not). |
 | `$SecurityDaysBack` | `7` | Days of sign-in events to export from the Security log. |
+| `$MaxLogFileMB` | `50` | Citrix and VPN log files larger than this are skipped. |
 | `$EndpointsToTest` | Microsoft sign-in and Intune endpoints | Tested on port 443. Add your federation identity provider (for example `yourtenant.okta.com`) or VPN gateway. |
 
 ## What it collects
@@ -36,7 +37,7 @@ At the top of the script:
 | `CollectionInfo.txt` | Who ran it, the signed-in user, local and UTC time, time zone, last boot |
 | `dsregcmd-status.txt` | `dsregcmd /status` as the admin running the script |
 | `User\` | `dsregcmd /status` and `whoami /all` as the **signed-in user** |
-| `EventLogs\` | Autopilot, MDM Admin and Operational, User Device Registration, AAD, Group Policy, User Profile Service, Shell-Core, WLAN-AutoConfig, NetworkProfile, Task Scheduler, System, Application |
+| `EventLogs\` | Autopilot, MDM Admin and Operational, User Device Registration, AAD, Group Policy, User Profile Service, Shell-Core, WLAN-AutoConfig, NetworkProfile, Task Scheduler, System, Application, DHCP Admin and Operational, Wired-AutoConfig (802.1X), NCSI, VPN-Client |
 | `EventLogs\Security-Logons.evtx` | Sign-in, failed sign-in, sign-out, lock and unlock events |
 | `EventLogs\Security-Logons-Interactive.csv` | Interactive sign-ins only, with logon type |
 | `GroupPolicy\` | `gpresult` HTML for the computer and the signed-in user |
@@ -44,6 +45,9 @@ At the top of the script:
 | `AutopilotDiag.cab` | `mdmdiagnosticstool` CAB for Autopilot, DeviceEnrollment, DeviceProvisioning |
 | `IntuneManagementExtension\` | All IME logs (Win32 apps, Remediations) |
 | `Network\` | `ipconfig /all`, WinHTTP proxy, DC locator, secure channel, network profiles, endpoint tests |
+| `CitrixVPN\Network\` | Adapters, adapter bindings (shows filter drivers such as Citrix DNE), interface metrics, IP configuration, routes, ARP, DNS servers, NRPT (split DNS), DNS resolution tests, wired 802.1X, Windows Filtering Platform state and filters |
+| `CitrixVPN\Citrix\` | Citrix Secure Access installed versions, services, drivers, registry (`HKLM\SOFTWARE\Citrix` and policies), log folders from Program Files, ProgramData and the signed-in user's profile, installer logs from `C:\Windows\Temp` |
+| `CitrixVPN\` | Windows built-in VPN connections and the all-users phonebook (`rasphone.pbk`) |
 | `Registry\` | Enrollments, Autopilot, OOBE, setup state, IME, MDM device policies, HybridJoinWait |
 | `AutopilotProfile\` | Autopilot profile JSON files |
 | `Panther\` | Setup logs (the `Rollback` folder is excluded) |
@@ -67,6 +71,15 @@ At the top of the script:
 - **Device certificate time:** the start date of the Entra device certificate is
   set 30 minutes before it was issued. Use event 306 for the real join time.
 
+- **Network lost during setup:** in `CitrixVPN\Network\adapter-bindings.txt`, check
+  which filters are bound to the Ethernet adapter. In `ip-configuration.txt`, a
+  `169.254.x.x` address means DHCP did not answer. `wfp-filters.xml` shows
+  whether Windows Filtering Platform filters (used by Citrix Always On) are
+  blocking traffic.
+- **VPN on the office network:** in `ip-interface-metrics.txt`, a VPN adapter
+  with a lower metric than Ethernet is preferred. `dns-servers.txt` and
+  `dns-resolution-tests.txt` show whether name lookups go to the VPN's DNS server.
+
 ## Notes
 
 - `TaskScheduler.evtx` is empty unless the Task Scheduler Operational log was
@@ -74,5 +87,9 @@ At the top of the script:
   it is off.
 - The MDM and AAD logs are small by default and roll over. Collect soon after
   the build.
+- `wfp-filters.xml` can be several MB. The ZIP compresses it well.
+- Citrix log locations differ between client versions. The script copies every
+  log-type file it finds in the known folders and writes `NO-CITRIX-LOGS.txt` if
+  none exist.
 - If no user is signed in, the user-context step and the user `gpresult` are
   skipped, and `User\NO-USER.txt` is written.
