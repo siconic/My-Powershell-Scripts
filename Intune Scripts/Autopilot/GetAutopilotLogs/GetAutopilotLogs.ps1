@@ -1,0 +1,472 @@
+#Requires -RunAsAdministrator
+
+<#
+.SYNOPSIS
+    Collects Microsoft Autopilot, Entra ID, Intune, and enrollment diagnostics.
+
+.DESCRIPTION
+    Run in an elevated PowerShell window on the affected device, ideally while the
+    affected user is still signed in (some items are collected in that user's context).
+
+.OUTPUTS
+    ZIP archive containing:
+    - CollectionInfo.txt          Who ran it, which user was signed in, times (local and UTC)
+    - dsregcmd-status.txt         dsregcmd as the admin running this script
+    - User\                       dsregcmd and whoami as the SIGNED-IN USER (PRT state)
+    - EventLogs\                  Autopilot, MDM, device registration, AAD, Group Policy,
+                                  User Profile, Shell-Core, network, Task Scheduler, System, Application
+    - EventLogs\Security-Logons   Filtered sign-in, sign-out, lock and unlock events + readable CSV
+    - GroupPolicy\                gpresult for computer and signed-in user
+    - MDMDiag\                    MDMDiagReport.html and related files
+    - AutopilotDiag.cab           MDM diagnostic CAB (Autopilot, enrollment, provisioning)
+    - IntuneManagementExtension\  All IME logs (Win32 apps, Remediations, Wait-HybridJoin)
+    - Network\                    ipconfig, proxy, DC locator, endpoint tests
+    - Registry\                   Enrollment, Autopilot, OOBE, setup state, IME, HybridJoinWait
+    - AutopilotProfile\           Autopilot profile JSON files
+    - Panther\                    Setup logs (Rollback folder excluded)
+    - Certificates.txt, LocalAdministrators.txt, AutomaticDeviceJoinTask.txt,
+      TimeZone.txt, ComputerInfo.txt, ComputerSystem.txt, BIOS.txt
+
+.NOTES
+    Recommended for post-Autopilot troubleshooting.
+    The user-context step briefly opens a command window in the signed-in user's session.
+#>
+
+# =====================================================================
+# Settings
+# =====================================================================
+
+$OrgName          = 'COMPANY'  # Registry folder used by Wait-HybridJoin (HKLM\SOFTWARE\<OrgName>\HybridJoinWait).
+$SecurityDaysBack = 7        # How many days of sign-in events to export from the Security log.
+
+$EndpointsToTest = @(
+    'login.microsoftonline.com'
+    'enterpriseregistration.windows.net'
+    'device.login.microsoftonline.com'
+    'enrollment.manage.microsoft.com'
+    'manage.microsoft.com'
+    # Add your federation identity provider if you use one, for example:
+    # 'yourtenant.okta.com'
+)
+
+# =====================================================================
+# Setup
+# =====================================================================
+
+$Timestamp  = Get-Date -Format "yyyyMMdd_HHmmss"
+$OutputRoot = "C:\Temp\AutopilotCollection_$Timestamp"
+
+New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
+
+Write-Host "Collecting Autopilot diagnostics..." -ForegroundColor Green
+
+function New-SubFolder
+{
+    param([string]$Name)
+    $Path = Join-Path $OutputRoot $Name
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    return $Path
+}
+
+function Invoke-ToFile
+{
+    # Runs a native command and saves its output (stdout and stderr) to a file.
+    param([string]$File, [scriptblock]$Command)
+    try
+    {
+        & $Command 2>&1 | Out-File -FilePath $File -Width 4096
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0)
+        {
+            "`r`n[Exit code: $LASTEXITCODE]" | Out-File -FilePath $File -Append
+        }
+    }
+    catch
+    {
+        "FAILED: $($_.Exception.Message)" | Out-File -FilePath $File
+    }
+}
+
+# Domain and signed-in user
+$CS     = Get-CimInstance Win32_ComputerSystem
+$Domain = $CS.Domain
+
+$SignedInUser = $CS.UserName
+if (-not $SignedInUser)
+{
+    # Win32_ComputerSystem.UserName is empty for Remote Desktop sessions. Use the owner of explorer.exe instead.
+    $Explorer = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($Explorer)
+    {
+        $Owner = Invoke-CimMethod -InputObject $Explorer -MethodName GetOwner -ErrorAction SilentlyContinue
+        if ($Owner -and $Owner.User) { $SignedInUser = "$($Owner.Domain)\$($Owner.User)" }
+    }
+}
+
+# =====================================================================
+# Collection Info
+# =====================================================================
+
+$Now = Get-Date
+@(
+    "Collected (local) : $($Now.ToString('yyyy-MM-dd HH:mm:ss'))"
+    "Collected (UTC)   : $($Now.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'))"
+    "Time zone         : $((Get-TimeZone).Id)"
+    "Computer          : $env:COMPUTERNAME"
+    "AD domain         : $Domain"
+    "Run by (admin)    : $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+    "Signed-in user    : $(if ($SignedInUser) { $SignedInUser } else { 'NONE DETECTED' })"
+    "Last boot         : $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime)"
+) | Out-File (Join-Path $OutputRoot "CollectionInfo.txt")
+
+# =====================================================================
+# Device Registration Status (admin context)
+# =====================================================================
+
+Write-Host "Collecting dsregcmd status..."
+
+cmd /c "dsregcmd /status > `"$OutputRoot\dsregcmd-status.txt`""
+
+# =====================================================================
+# NEW: Signed-in user context (dsregcmd + whoami)
+# The admin-context dsregcmd shows the ADMIN's PRT, not the user's.
+# This runs a one-time scheduled task as the signed-in user to capture the user's state.
+# =====================================================================
+
+$UserFolder = New-SubFolder "User"
+
+if ($SignedInUser)
+{
+    Write-Host "Collecting dsregcmd as signed-in user $SignedInUser..."
+
+    $TaskName   = "AutopilotCollect_User_$Timestamp"
+    # Public Documents is writable by standard users, so the user-context task can save its output there.
+    $TempPrefix = Join-Path "$env:PUBLIC\Documents" "AutopilotCollect_$Timestamp"
+    $DsregFile  = "$TempPrefix`_dsregcmd.txt"
+    $WhoamiFile = "$TempPrefix`_whoami.txt"
+    $DoneFile   = "$TempPrefix`_done.txt"
+
+    try
+    {
+        $Arg = "/c dsregcmd /status > `"$DsregFile`" 2>&1 & whoami /all > `"$WhoamiFile`" 2>&1 & echo done > `"$DoneFile`""
+        $Action    = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $Arg
+        $Principal = New-ScheduledTaskPrincipal -UserId $SignedInUser -LogonType Interactive -RunLevel Limited
+        $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+
+        Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $TaskName
+
+        # Wait up to 60 seconds for the task to finish.
+        $Deadline = (Get-Date).AddSeconds(60)
+        while (-not (Test-Path $DoneFile) -and (Get-Date) -lt $Deadline) { Start-Sleep -Seconds 2 }
+
+        if (Test-Path $DsregFile)  { Move-Item $DsregFile  (Join-Path $UserFolder "dsregcmd-status-user.txt") -Force }
+        if (Test-Path $WhoamiFile) { Move-Item $WhoamiFile (Join-Path $UserFolder "whoami-user.txt") -Force }
+        if (Test-Path $DoneFile)   { Remove-Item $DoneFile -Force }
+        else { Write-Warning "User-context task did not finish within 60 seconds." }
+    }
+    catch
+    {
+        Write-Warning "User-context collection failed: $($_.Exception.Message)"
+        "FAILED: $($_.Exception.Message)" | Out-File (Join-Path $UserFolder "ERROR.txt")
+    }
+    finally
+    {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+else
+{
+    Write-Warning "No signed-in user found. Skipping user-context collection."
+    "No signed-in user was found when the script ran." | Out-File (Join-Path $UserFolder "NO-USER.txt")
+}
+
+# =====================================================================
+# Event Logs
+# =====================================================================
+
+$LogsFolder = New-SubFolder "EventLogs"
+
+$EventLogs = @(
+    @{ Name = "Autopilot";              Log = "Microsoft-Windows-ModernDeployment-Diagnostics-Provider/Autopilot" }
+    @{ Name = "MDM";                    Log = "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin" }
+    @{ Name = "MDM-Operational";        Log = "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Operational" }   # NEW
+    @{ Name = "UserDeviceRegistration"; Log = "Microsoft-Windows-User Device Registration/Admin" }
+    @{ Name = "AAD";                    Log = "Microsoft-Windows-AAD/Operational" }
+    @{ Name = "GroupPolicy";            Log = "Microsoft-Windows-GroupPolicy/Operational" }                                      # NEW
+    @{ Name = "UserProfileService";     Log = "Microsoft-Windows-User Profile Service/Operational" }                             # NEW
+    @{ Name = "ShellCore";              Log = "Microsoft-Windows-Shell-Core/Operational" }                                       # NEW
+    @{ Name = "WLAN-AutoConfig";        Log = "Microsoft-Windows-WLAN-AutoConfig/Operational" }                                  # NEW
+    @{ Name = "NetworkProfile";         Log = "Microsoft-Windows-NetworkProfile/Operational" }                                   # NEW
+    @{ Name = "TaskScheduler";          Log = "Microsoft-Windows-TaskScheduler/Operational" }                                    # NEW (off by default)
+    @{ Name = "System";                 Log = "System" }                                                                         # NEW
+    @{ Name = "Application";            Log = "Application" }                                                                    # NEW
+)
+
+foreach ($Evt in $EventLogs)
+{
+    $File = Join-Path $LogsFolder "$($Evt.Name).evtx"
+
+    wevtutil epl $Evt.Log $File /ow:true 2>$null
+
+    # try/catch does not catch failures of .exe tools, so check the exit code.
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Not exported: $($Evt.Name) (log missing or exit code $LASTEXITCODE)" }
+    else { Write-Host "Exported: $($Evt.Name)" }
+}
+
+# Task Scheduler Operational log is off by default. Note its state so an empty file is not misread.
+$TsLog = Get-WinEvent -ListLog "Microsoft-Windows-TaskScheduler/Operational" -ErrorAction SilentlyContinue
+if ($TsLog -and -not $TsLog.IsEnabled)
+{
+    "Task Scheduler Operational log is DISABLED on this device, so TaskScheduler.evtx is empty." |
+        Out-File (Join-Path $LogsFolder "TaskScheduler-DISABLED.txt")
+}
+
+# =====================================================================
+# NEW: Security log - sign-in events only
+# 4624 sign-in, 4625 failed sign-in, 4634/4647 sign-out, 4800/4801 lock/unlock
+# =====================================================================
+
+Write-Host "Exporting sign-in events from the Security log ($SecurityDaysBack days)..."
+
+$Ms = $SecurityDaysBack * 24 * 60 * 60 * 1000
+$Query = "*[System[(EventID=4624 or EventID=4625 or EventID=4634 or EventID=4647 or EventID=4800 or EventID=4801) and TimeCreated[timediff(@SystemTime) <= $Ms]]]"
+
+wevtutil epl Security (Join-Path $LogsFolder "Security-Logons.evtx") /q:"$Query" /ow:true 2>$null
+if ($LASTEXITCODE -ne 0) { Write-Warning "Security log export failed (exit code $LASTEXITCODE)" }
+
+# Readable CSV of interactive sign-ins only (skips service and computer accounts).
+# Logon types: 2 = Interactive, 7 = Unlock, 10 = Remote Desktop, 11 = CACHED (no DC/network at sign-in)
+$LogonTypeNames = @{ '2' = 'Interactive'; '7' = 'Unlock'; '10' = 'RemoteDesktop'; '11' = 'CachedInteractive' }
+try
+{
+    $Start = (Get-Date).AddDays(-$SecurityDaysBack)
+    Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4624, 4625, 4800, 4801; StartTime = $Start } -ErrorAction Stop |
+        ForEach-Object {
+            $X = [xml]$_.ToXml()
+            $D = @{}
+            foreach ($N in $X.Event.EventData.Data) { $D[$N.Name] = $N.'#text' }
+            $Type = $D['LogonType']
+            if ($_.Id -in 4800, 4801 -or $Type -in '2', '7', '10', '11')
+            {
+                [pscustomobject]@{
+                    TimeLocal = $_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
+                    TimeUTC   = $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                    EventId   = $_.Id
+                    Event     = switch ($_.Id) { 4624 { 'SignIn' } 4625 { 'FailedSignIn' } 4800 { 'Locked' } 4801 { 'Unlocked' } }
+                    LogonType = if ($Type) { "$Type ($($LogonTypeNames[$Type]))" } else { '' }
+                    User      = "$($D['TargetDomainName'])\$($D['TargetUserName'])"
+                    Status    = $D['Status']
+                    SubStatus = $D['SubStatus']
+                }
+            }
+        } |
+        Sort-Object TimeLocal |
+        Export-Csv (Join-Path $LogsFolder "Security-Logons-Interactive.csv") -NoTypeInformation
+}
+catch
+{
+    Write-Warning "Could not build sign-in summary: $($_.Exception.Message)"
+}
+
+# =====================================================================
+# NEW: Group Policy results
+# =====================================================================
+
+Write-Host "Collecting Group Policy results..."
+
+$GpFolder = New-SubFolder "GroupPolicy"
+
+gpresult /scope computer /h (Join-Path $GpFolder "gpresult-computer.html") /f 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Warning "gpresult (computer) exit code: $LASTEXITCODE" }
+
+if ($SignedInUser)
+{
+    gpresult /user $SignedInUser /scope user /h (Join-Path $GpFolder "gpresult-user.html") /f 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "gpresult (user) exit code: $LASTEXITCODE. The user may not have Group Policy data yet." }
+}
+
+# =====================================================================
+# Intune Management Extension Logs
+# =====================================================================
+
+$ImeSource = "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs"
+$ImeDest   = Join-Path $OutputRoot "IntuneManagementExtension"
+
+if (Test-Path $ImeSource)
+{
+    Write-Host "Collecting IME logs..."
+
+    # Create the destination folder first. Without this, Copy-Item creates a single FILE
+    # and each log overwrites the previous one.
+    New-Item -ItemType Directory -Path $ImeDest -Force | Out-Null
+
+    Copy-Item `
+        -Path "$ImeSource\*" `
+        -Destination $ImeDest `
+        -Recurse `
+        -Force `
+        -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
+# Panther Logs (CHANGED: Rollback folder excluded; UnattendGC is included as a subfolder)
+# =====================================================================
+
+Write-Host "Collecting Panther logs..."
+
+$PantherDest = New-SubFolder "Panther"
+
+if (Test-Path "C:\Windows\Panther")
+{
+    robocopy "C:\Windows\Panther" $PantherDest /E /XD Rollback /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+    # robocopy exit codes 0-7 mean success; 8 or higher means some files failed (usually locked files).
+    if ($LASTEXITCODE -ge 8) { Write-Warning "Some Panther files could not be copied (robocopy exit code $LASTEXITCODE)" }
+}
+
+# =====================================================================
+# NEW: Autopilot profile files
+# =====================================================================
+
+$ApProfileFolder = New-SubFolder "AutopilotProfile"
+
+foreach ($Pattern in @("C:\Windows\ServiceState\wmansvc\*.json", "C:\Windows\Provisioning\Autopilot\*.json"))
+{
+    Copy-Item -Path $Pattern -Destination $ApProfileFolder -Force -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
+# Registry
+# =====================================================================
+
+$RegFolder = New-SubFolder "Registry"
+
+Write-Host "Exporting registry data..."
+
+$RegistryExports = [ordered]@{
+    "Enrollments.reg"           = "HKLM\SOFTWARE\Microsoft\Enrollments"
+    "Autopilot.reg"             = "HKLM\SOFTWARE\Microsoft\Provisioning\Diagnostics\AutoPilot"
+    "OOBE.reg"                  = "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE"
+    "SetupState.reg"            = "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State"
+    "HybridJoinWait.reg"        = "HKLM\SOFTWARE\$OrgName\HybridJoinWait"
+    "IntuneManagementExt.reg"   = "HKLM\SOFTWARE\Microsoft\IntuneManagementExtension"            # NEW: Win32 app and Remediation state
+    "PolicyManager-current.reg" = "HKLM\SOFTWARE\Microsoft\PolicyManager\current\device"        # NEW: MDM policies applied to the device
+}
+
+foreach ($Item in $RegistryExports.GetEnumerator())
+{
+    reg export $Item.Value (Join-Path $RegFolder $Item.Key) /y 2>&1 | Out-Null
+
+    # try/catch does not catch failures of .exe tools, so check the exit code.
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Not found or failed: $($Item.Value)" }
+}
+
+# =====================================================================
+# MDM Diagnostics
+# =====================================================================
+
+Write-Host "Creating MDM Diagnostic CAB..."
+
+# The area list must be in quotes, or PowerShell treats each ";" as the end of a command.
+mdmdiagnosticstool.exe `
+    -area "Autopilot;DeviceEnrollment;DeviceProvisioning" `
+    -cab (Join-Path $OutputRoot "AutopilotDiag.cab")
+if ($LASTEXITCODE -ne 0) { Write-Warning "mdmdiagnosticstool (cab) exit code: $LASTEXITCODE" }
+
+# NEW: MDMDiagReport.html (blocked GPOs, applied policies, certificates). The CAB does not include it.
+Write-Host "Creating MDMDiagReport..."
+
+$MdmFolder = New-SubFolder "MDMDiag"
+mdmdiagnosticstool.exe -out $MdmFolder
+if ($LASTEXITCODE -ne 0) { Write-Warning "mdmdiagnosticstool (report) exit code: $LASTEXITCODE" }
+
+# =====================================================================
+# NEW: Network snapshot
+# =====================================================================
+
+Write-Host "Collecting network information..."
+
+$NetFolder = New-SubFolder "Network"
+
+Invoke-ToFile (Join-Path $NetFolder "ipconfig.txt")      { ipconfig /all }
+Invoke-ToFile (Join-Path $NetFolder "winhttp-proxy.txt") { netsh winhttp show proxy }
+Invoke-ToFile (Join-Path $NetFolder "dc-locator.txt")    { nltest "/dsgetdc:$Domain" }
+Invoke-ToFile (Join-Path $NetFolder "secure-channel.txt"){ nltest "/sc_query:$Domain" }
+
+Get-NetConnectionProfile -ErrorAction SilentlyContinue |
+    Format-List Name, InterfaceAlias, NetworkCategory, IPv4Connectivity, IPv6Connectivity |
+    Out-File (Join-Path $NetFolder "connection-profiles.txt")
+
+$EndpointsToTest | ForEach-Object {
+    $R = Test-NetConnection $_ -Port 443 -WarningAction SilentlyContinue
+    [pscustomobject]@{
+        Endpoint    = $_
+        RemoteIP    = $R.RemoteAddress
+        Port443Open = $R.TcpTestSucceeded
+    }
+} | Format-Table -AutoSize | Out-File (Join-Path $NetFolder "endpoint-tests.txt") -Width 4096
+
+# =====================================================================
+# Device Information
+# =====================================================================
+
+Write-Host "Collecting device information..."
+
+Get-ComputerInfo |
+    Out-File (Join-Path $OutputRoot "ComputerInfo.txt")
+
+$CS |
+    Format-List * |
+    Out-File (Join-Path $OutputRoot "ComputerSystem.txt")
+
+Get-CimInstance Win32_BIOS |
+    Format-List * |
+    Out-File (Join-Path $OutputRoot "BIOS.txt")
+
+# Time zone, so log times can be lined up with UTC.
+Get-TimeZone |
+    Out-File (Join-Path $OutputRoot "TimeZone.txt")
+
+# Triggers and last result of the hybrid join task.
+$JoinTask = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Workplace Join\' -TaskName 'Automatic-Device-Join' -ErrorAction SilentlyContinue
+if ($JoinTask)
+{
+    & {
+        "=== Task state ==="
+        $JoinTask | Select-Object TaskName, State | Format-List
+        "=== Last run ==="
+        $JoinTask | Get-ScheduledTaskInfo | Select-Object LastRunTime, @{n='LastTaskResult';e={'0x{0:X8}' -f $_.LastTaskResult}}, NextRunTime | Format-List
+        "=== Triggers ==="
+        $JoinTask.Triggers | Select-Object @{n='Type';e={$_.CimClass.CimClassName}}, Enabled, Delay, Subscription | Format-List
+    } | Out-File (Join-Path $OutputRoot "AutomaticDeviceJoinTask.txt") -Width 4096
+}
+
+# NEW: Machine certificates (Entra device certificate, Intune MDM certificate, others)
+Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+    Select-Object Subject, Issuer, Thumbprint, NotBefore, NotAfter, HasPrivateKey,
+                  @{n='EKU';e={ ($_.EnhancedKeyUsageList | ForEach-Object { $_.FriendlyName }) -join ', ' }} |
+    Format-List |
+    Out-File (Join-Path $OutputRoot "Certificates.txt") -Width 4096
+
+# NEW: Local Administrators group members.
+# net localgroup is used because Get-LocalGroupMember fails when the group contains Entra or orphaned members.
+$AdminGroup = (Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue).Name
+if (-not $AdminGroup) { $AdminGroup = 'Administrators' }
+Invoke-ToFile (Join-Path $OutputRoot "LocalAdministrators.txt") { net localgroup "$AdminGroup" }
+
+# =====================================================================
+# ZIP Everything
+# =====================================================================
+
+$ZipFile = "$OutputRoot.zip"
+
+Write-Host "Creating ZIP archive..."
+
+Compress-Archive `
+    -Path "$OutputRoot\*" `
+    -DestinationPath $ZipFile `
+    -Force
+
+Write-Host ""
+Write-Host "Collection Complete" -ForegroundColor Green
+Write-Host "Folder: $OutputRoot"
+Write-Host "ZIP:    $ZipFile"
