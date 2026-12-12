@@ -49,6 +49,7 @@ The installer writes these values to `HKLM\SOFTWARE\Packages\HostRename`:
 
 - `InstallFolder`: for example `C:\ProgramData\COMPANY\RenameHost`
 - `OrgName`
+- `ADPermission`: result of the AD permission check (see below)
 
 `RenameComputer.ps1` adds `OldHostname`, `NewHostname` and `Rename` there.
 
@@ -94,12 +95,85 @@ Apps > Windows > Add > Windows app (Win32), then upload `Installer.intunewin`.
 | Run script as 32-bit process on 64-bit clients | No (Yes also works) |
 | Enforce script signature check | No, unless the scripts are signed |
 
+## Active Directory permission (domain-joined and hybrid devices)
+
+Do this once per OU before you deploy the app to domain-joined or hybrid-joined
+devices. Entra ID joined devices do not need it.
+
+`RenameComputer.ps1` runs as SYSTEM and calls `Rename-Computer` without
+`-DomainCredential`. On a domain-joined device SYSTEM works on the network as the
+computer account (`DOMAIN\NAME$`), so the computer renames its own AD object.
+By default a computer may update its own DNS host name and service principal
+names, but not its own `sAMAccountName`, so the rename fails with
+"Access is denied" until you grant it.
+
+Grant these rights to **SELF** on **descendant Computer objects** of the OU that
+holds the devices (or a parent OU):
+
+| Right | Default on computer objects |
+|---|---|
+| Write `sAMAccountName` | No, this is the one you usually add |
+| Validated write to DNS host name | Yes |
+| Validated write to service principal name | Yes |
+| Write account restrictions (optional) | Yes, often added with the others |
+
+With Active Directory Users and Computers:
+
+1. Right-click the OU and choose **Delegate Control**.
+2. Add **SELF** (type `SELF`, then **Check Names**).
+3. Choose **Create a custom task to delegate**, then **Only the following
+   objects in the folder** and **Computer objects**.
+4. Under **Show these permissions**, tick **General** and **Property-specific**,
+   then select **Validated write to DNS host name**, **Validated write to
+   service principal name** and **Write sAMAccountName** (and **Write Account
+   Restrictions** if you want it).
+5. Finish the wizard.
+
+Or from an elevated prompt on a computer with the AD tools
+(replace the OU path):
+
+```
+dsacls "OU=Workstations,DC=contoso,DC=com" /I:S /G "SELF:WP;sAMAccountName;computer"
+dsacls "OU=Workstations,DC=contoso,DC=com" /I:S /G "SELF:WS;Validated write to DNS host name;computer"
+dsacls "OU=Workstations,DC=contoso,DC=com" /I:S /G "SELF:WS;Validated write to service principal name;computer"
+```
+
+A broader alternative some admins use is **Write all properties** for SELF on
+Computer objects. It works, but it gives each computer more rights on its own
+object than the rename needs.
+
+### Installer check
+
+`Installer.ps1` checks these rights during the install. It runs as SYSTEM, so it
+asks the domain controller as the computer account itself: it reads
+`allowedAttributesEffective` on the computer object (the attributes the computer
+may write) and the object's permissions for the validated writes. The result is
+written to the log and to the registry value `ADPermission` in
+`HKLM\SOFTWARE\Packages\HostRename`:
+
+| `ADPermission` | Meaning |
+|---|---|
+| `Granted` | The computer may rename its AD object. |
+| `Missing` | At least one right is missing. The log names which ones. |
+| `NotDomainJoined` | Entra ID joined or workgroup device; nothing to check. |
+| `Unknown` | The check could not run, usually because no domain controller was reachable. |
+
+A missing permission does **not** fail the install. The scheduled task has to
+stay in place so it can rename the device as soon as the OU is fixed, and a
+failed install would only make Intune retry an install that cannot change AD
+permissions. Look for `WARNING` and `MISSING` lines in the log, or report on
+the `ADPermission` value, to find devices in OUs that still need the delegation.
+
+The installer checks once. After you fix the OU, the next rename run succeeds
+without a reinstall; `ADPermission` keeps the old value until the app is
+reinstalled.
+
 ## Results and logs on the device
 
 - Log: `C:\ProgramData\<OrgName>\Log\RenameInstall.log` (installer and every
   rename run)
 - Registry: `HKLM\SOFTWARE\Packages\HostRename`
-  (`Rename = 1` after a successful rename)
+  (`Rename = 1` after a successful rename, `ADPermission` from the installer check)
 - Intune agent log: `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\IntuneManagementExtension.log`
 
 ## Notes
@@ -109,5 +183,6 @@ Apps > Windows > Add > Windows app (Win32), then upload `Installer.intunewin`.
   and restart.
 - On a domain-joined or hybrid-joined device the rename also changes the AD
   computer object. It needs a reachable domain controller and permission for
-  the computer account to rename itself. When it fails, the error is in the log
-  and the task tries again at the next run.
+  the computer account to rename itself (see
+  [Active Directory permission](#active-directory-permission-domain-joined-and-hybrid-devices)).
+  When it fails, the error is in the log and the task tries again at the next run.
