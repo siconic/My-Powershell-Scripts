@@ -92,6 +92,54 @@ function Write-Log {
 
 
 # =====================================================================
+# Local Group Member SIDs (ADSI)
+#
+# Get-LocalGroupMember is not used. It resolves every member's name and
+# fails with error 1789 (trust relationship failure) when the group has
+# a domain member and no domain controller can be reached, for example
+# a hybrid-joined Autopilot device off the corporate network.
+# The WinNT ADSI provider returns each member's SID without a name
+# lookup. A member whose SID cannot be read is counted as skipped.
+# =====================================================================
+
+function Get-LocalGroupMemberSid {
+
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$GroupSid
+    )
+
+    $GroupName = (New-Object System.Security.Principal.SecurityIdentifier $GroupSid).Translate(
+        [System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+
+    $Group = [ADSI]"WinNT://$env:COMPUTERNAME/$GroupName,group"
+
+    $Sids = New-Object System.Collections.Generic.List[string]
+    $Skipped = 0
+
+    foreach ($Member in @($Group.Invoke('Members'))) {
+
+        try {
+
+            $SidBytes = $Member.GetType().InvokeMember('objectSid', 'GetProperty', $null, $Member, $null)
+            $Sids.Add((New-Object System.Security.Principal.SecurityIdentifier($SidBytes, 0)).Value)
+        }
+        catch {
+
+            $Skipped++
+        }
+    }
+
+    return @{
+        GroupName = $GroupName
+        Group     = $Group
+        Sids      = $Sids.ToArray()
+        Skipped   = $Skipped
+    }
+}
+
+
+# =====================================================================
 # Start Remediation
 # =====================================================================
 
@@ -229,12 +277,14 @@ try {
     Write-Log "------------------------------------------------------------"
     Write-Log "Checking Local Administrators membership."
 
-    $AdminMembers = Get-LocalGroupMember `
-        -SID $AdministratorsSID `
-        -ErrorAction Stop
+    $AdminGroup = Get-LocalGroupMemberSid -GroupSid $AdministratorsSID
 
-    $AdminMember = $AdminMembers | Where-Object {
-        $_.SID.Value -eq $LocalUser.SID.Value
+    Write-Log "Group Name       : $($AdminGroup.GroupName)"
+    Write-Log "Member Count     : $(@($AdminGroup.Sids).Count)"
+
+    if ($AdminGroup.Skipped -gt 0) {
+
+        Write-Log "Members Skipped  : $($AdminGroup.Skipped) (SID could not be read)"
     }
 
 
@@ -242,15 +292,12 @@ try {
     # Add To Local Administrators
     # =================================================================
 
-    if ($null -eq $AdminMember) {
+    if (@($AdminGroup.Sids) -notcontains $LocalUser.SID.Value) {
 
         Write-Log "Admin Membership : NOT PRESENT"
         Write-Log "Action           : Adding '$AccountName' to Local Administrators."
 
-        Add-LocalGroupMember `
-            -SID $AdministratorsSID `
-            -Member $AccountName `
-            -ErrorAction Stop
+        $AdminGroup.Group.Add("WinNT://$env:COMPUTERNAME/$AccountName,user")
 
         Write-Log "Admin Membership : ADDED SUCCESSFULLY"
 
@@ -273,13 +320,7 @@ try {
         -Name $AccountName `
         -ErrorAction Stop
 
-    $FinalAdminMembers = Get-LocalGroupMember `
-        -SID $AdministratorsSID `
-        -ErrorAction Stop
-
-    $FinalAdminMember = $FinalAdminMembers | Where-Object {
-        $_.SID.Value -eq $FinalUser.SID.Value
-    }
+    $FinalAdminGroup = Get-LocalGroupMemberSid -GroupSid $AdministratorsSID
 
 
     if (-not $FinalUser.Enabled) {
@@ -288,7 +329,7 @@ try {
     }
 
 
-    if ($null -eq $FinalAdminMember) {
+    if (@($FinalAdminGroup.Sids) -notcontains $FinalUser.SID.Value) {
 
         throw "Final validation failed: '$AccountName' is not a Local Administrator."
     }

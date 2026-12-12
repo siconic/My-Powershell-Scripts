@@ -33,15 +33,32 @@ try {
     # Check Local Administrators membership
     # ---------------------------------------------------------------
 
-    $AdminMembers = Get-LocalGroupMember `
-        -SID $AdministratorsSID `
-        -ErrorAction Stop
+    # Get-LocalGroupMember is not used: it fails with error 1789 when the
+    # group has a domain member and no domain controller can be reached
+    # (devices off the corporate network). The WinNT ADSI provider returns
+    # each member's SID without a name lookup.
 
-    $IsAdministrator = $AdminMembers | Where-Object {
-        $_.SID.Value -eq $LocalUser.SID.Value
+    $AdminGroupName = (New-Object System.Security.Principal.SecurityIdentifier $AdministratorsSID).Translate(
+        [System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+
+    $AdminGroup = [ADSI]"WinNT://$env:COMPUTERNAME/$AdminGroupName,group"
+
+    $AdminSids = New-Object System.Collections.Generic.List[string]
+
+    foreach ($Member in @($AdminGroup.Invoke('Members'))) {
+
+        try {
+
+            $SidBytes = $Member.GetType().InvokeMember('objectSid', 'GetProperty', $null, $Member, $null)
+            $AdminSids.Add((New-Object System.Security.Principal.SecurityIdentifier($SidBytes, 0)).Value)
+        }
+        catch {
+
+            # Member SID could not be read; it cannot be the local account.
+        }
     }
 
-    if ($null -eq $IsAdministrator) {
+    if ($AdminSids -notcontains $LocalUser.SID.Value) {
 
         Write-Output "Non-Compliant: '$AccountName' exists but is not a member of Local Administrators."
         Exit 1
