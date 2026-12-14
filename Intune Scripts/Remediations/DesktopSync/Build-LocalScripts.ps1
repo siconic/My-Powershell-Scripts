@@ -14,7 +14,8 @@
     Local\Configuration.txt.
 
 .NOTES
-    Version : 1.0
+    Version : 1.1
+    1.1 - Error message points to Configuration.sample.txt.
     1.0 - First version.
 #>
 
@@ -22,7 +23,7 @@ $LocalFolder = Join-Path $PSScriptRoot 'Local'
 $ConfigFile = Join-Path $LocalFolder 'Configuration.txt'
 
 if (-not (Test-Path -LiteralPath $ConfigFile)) {
-    throw "Missing $ConfigFile. Copy the Configuration region from DesktopSyncDetection.ps1 into it and fill in the real values."
+    throw "Missing $ConfigFile. Copy Configuration.sample.txt to that path and fill in the real values."
 }
 
 $Pattern = '(?s)#region Configuration.*?#endregion Configuration'

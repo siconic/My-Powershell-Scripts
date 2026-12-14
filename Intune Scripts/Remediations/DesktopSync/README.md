@@ -9,6 +9,7 @@ server. Version 2.1.
 | `DesktopSyncDetection.ps1` | Detection script (placeholders) |
 | `DesktopSyncRemediation.ps1` | Remediation script (placeholders) |
 | `Build-LocalScripts.ps1` | Writes the deployable scripts with the real configuration to `Local\` |
+| `Configuration.sample.txt` | Sample configuration with placeholders; copy it to `Local\Configuration.txt` |
 | `Local\` | Git-ignored. `Configuration.txt` holds the real server and file names; the built scripts go here |
 
 ## What it manages
@@ -60,7 +61,8 @@ The `Configuration` region has four sections.
 The `Configuration` and `Shared functions` regions must be identical in both
 scripts.
 
-1. Put the real `Configuration` region in `Local\Configuration.txt`.
+1. Copy `Configuration.sample.txt` to `Local\Configuration.txt` and replace
+   every `<placeholder>` with the real value.
 2. Run `Build-LocalScripts.ps1`.
 3. Upload `Local\DesktopSyncDetection.ps1` and
    `Local\DesktopSyncRemediation.ps1` to Intune.

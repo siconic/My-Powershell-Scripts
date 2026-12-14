@@ -1,0 +1,80 @@
+SAMPLE CONFIGURATION FOR DESKTOPSYNC
+1. Copy this file to Local\Configuration.txt (the Local folder is git-ignored).
+2. Replace every <placeholder> with the real value. Add or delete lines as
+   needed. Every entry except the last one in a list ends with a comma.
+3. Run Build-LocalScripts.ps1 and upload the two scripts from Local\ to Intune.
+Only the text between the two region lines below is used.
+
+#region Configuration
+# ---------------------------------------------------------------------------
+# Keep this region identical in the detection and remediation scripts.
+# ---------------------------------------------------------------------------
+
+# Source folder on the file server. The computer account (SYSTEM) needs Read
+# access on the share and on the NTFS folders.
+$ShareRoot = '\\<FileServer>\<Share>$\Scripts'
+
+$PublicRoot = $env:PUBLIC
+if (-not $PublicRoot) { $PublicRoot = Join-Path $env:SystemDrive 'Users\Public' }
+$PublicDesktop = Join-Path $PublicRoot 'Desktop'
+
+$System32   = Join-Path $env:SystemRoot 'System32'
+$Wallpapers = Join-Path $env:SystemRoot 'Web\Wallpaper'
+$ChromeExe  = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")
+
+# 1. DEFAULT AND USER DESKTOPS
+#    Copied to C:\Users\Default\Desktop (new profiles) and to the desktop of
+#    every existing user profile (the OneDrive desktop when Known Folder Move
+#    is on). Path is relative to the desktop.
+$UserDesktopFiles = @(
+    @{ Source = 'Desktop\Icons\IPconfig.lnk';         Path = 'IPconfig.lnk' },
+    @{ Source = 'Desktop\Icons\<ORG> Intranet.url';   Path = '<ORG> Intranet.url' },
+    @{ Source = 'Desktop\Icons\<App1>.lnk';           Path = '<App1>.lnk' },
+    @{ Source = 'Desktop\Icons\<App2>.lnk';           Path = '<App2>.lnk' },
+    @{ Source = 'Desktop\Icons\<VPN>.lnk';            Path = '<VPN>.lnk' }
+)
+
+#    Office shortcuts on the same desktops. Created on the device (no share
+#    file needed), only when the program exists in one of $OfficeFolders.
+$OfficeFolders = @(
+    "$env:ProgramFiles\Microsoft Office\root\Office16",
+    "${env:ProgramFiles(x86)}\Microsoft Office\root\Office16"
+)
+$UserDesktopShortcuts = @(
+    @{ Path = 'Access.lnk';     Program = 'MSACCESS.EXE' },
+    @{ Path = 'Excel.lnk';      Program = 'EXCEL.EXE' },
+    @{ Path = 'Outlook.lnk';    Program = 'OUTLOOK.EXE' },
+    @{ Path = 'PowerPoint.lnk'; Program = 'POWERPNT.EXE' },
+    @{ Path = 'Word.lnk';       Program = 'WINWORD.EXE' }
+)
+
+# 2. PUBLIC DESKTOP (C:\Users\Public\Desktop, shown to every user)
+#    Copied from the share only when one of the RequirePath files exists,
+#    so no shortcut is placed for an app that is not installed.
+$PublicDesktopFiles = @(
+    @{ Source = 'Desktop\Public\Google Chrome.lnk';    Path = 'Google Chrome.lnk';    RequirePath = $ChromeExe },
+    @{ Source = 'Desktop\Public\VLC media player.lnk'; Path = 'VLC media player.lnk'; RequirePath = @("$env:ProgramFiles\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") },
+    @{ Source = 'Desktop\Public\<App3>.lnk';           Path = '<App3>.lnk';           RequirePath = @("$env:ProgramFiles\<Vendor>\<App3>\<App3>.exe") }
+)
+
+# 3. USER PROFILE SETTINGS (each user's registry and the Default profile)
+#    Desktop icons. Show = $true shows the icon, $false hides it.
+$DesktopIcons = @(
+    @{ Name = 'User files';   Clsid = '{59031a47-3f72-44a7-89c5-5595fe6b30ee}'; Show = $true },
+    @{ Name = 'Control Panel'; Clsid = '{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}'; Show = $true },
+    @{ Name = 'Network';      Clsid = '{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}'; Show = $true },
+    @{ Name = 'Recycle Bin';  Clsid = '{645FF040-5081-101B-9F08-00AA002F954E}'; Show = $true }
+)
+
+# 4. SYSTEM FILES
+#    Destination is the full path. RequirePath is optional.
+$SystemFiles = @(
+    @{ Source = 'Desktop\Icons\<App1>.ico';      Destination = "$System32\<App1>.ico" },
+    @{ Source = 'Desktop\Icons\<App2>.ico';      Destination = "$System32\<App2>.ico" },
+    @{ Source = 'Desktop\Icons\<ORG>icons.dll';  Destination = "$System32\<ORG>icons.dll" },
+    @{ Source = 'Desktop\Apps\<Config>.ini';     Destination = "$env:SystemRoot\<Config>.ini" },
+    @{ Source = 'Desktop\Apps\<Wallpaper>.jpg';  Destination = "$Wallpapers\<Wallpaper>.jpg" },
+    @{ Source = 'Desktop\Icons\<App1>.ico';      Destination = "$env:ProgramFiles\Google\Chrome\Application\<App1>.ico"; RequirePath = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" },
+    @{ Source = 'Desktop\Icons\<App2>.ico';      Destination = "$env:ProgramFiles\Google\Chrome\Application\<App2>.ico"; RequirePath = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" }
+)
+#endregion Configuration
