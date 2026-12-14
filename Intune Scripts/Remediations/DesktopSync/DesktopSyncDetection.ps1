@@ -19,7 +19,9 @@
     and inherits permissions from its folder.
 
     When the share is not reachable, only the Office shortcuts and desktop
-    icons are checked, and the output says so.
+    icons are checked, and the script exits 1. Intune runs the remediation
+    script only after exit 1, and the remediation script is the one that
+    waits for the share. This script does not wait.
 
     Exit 0 = compliant. Exit 1 = remediation needed; the output lists each
     problem.
@@ -34,7 +36,10 @@
     DesktopSyncDetection.ps1 and DesktopSyncRemediation.ps1.
 
 .NOTES
-    Version : 2.0
+    Version : 2.1
+    2.1 - Exits 1 when the share is not reachable (before: exit 0 when nothing
+          else was wrong), so that the remediation script runs and waits for
+          the share.
     2.0 - Restructured configuration in four sections: Default and user
           desktops, Public desktop, user profile settings, system files.
           Shortcuts go to the Default profile and every user profile desktop
@@ -457,10 +462,13 @@ finally {
     Dismount-UserHives
 }
 
-$Extra = @()
+# Reported as an issue: Intune starts the remediation script, which waits for
+# the share, only when this script exits 1.
 if (-not $ShareReachable) {
-    $Extra += "file server share not reachable ($ShareRoot), file checks skipped"
+    $Issues = @("File server share not reachable ($ShareRoot), file checks skipped") + $Issues
 }
+
+$Extra = @()
 $SourceMissing = @($SourceMissing | Sort-Object -Unique)
 if ($SourceMissing.Count -gt 0) {
     $Extra += "source missing on share (skipped): $($SourceMissing -join ', ')"

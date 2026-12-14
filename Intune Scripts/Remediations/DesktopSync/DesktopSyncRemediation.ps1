@@ -22,12 +22,15 @@
     Explorer has loaded) is renamed to <name>.old first; the .old file is
     deleted on a later run.
 
-    When the share is not reachable, only the Office shortcuts and desktop
-    icons are fixed.
+    When the share is not reachable, the Office shortcuts and desktop icons
+    are fixed first. The script then checks the share again every 5 minutes
+    for 30 minutes ($ShareRetryMinutes, $ShareWaitMinutes) and copies the
+    files as soon as the share is reachable. If it is still not reachable
+    after that time, the script fails (exit 1).
 
     Log: C:\ProgramData\Logs\DesktopSync\DesktopSyncRemediation.log
-    Exit 0 = all done. Exit 1 = at least one item could not be fixed (see the
-    log).
+    Exit 0 = all done. Exit 1 = at least one item could not be fixed, or the
+    share was not reachable within the wait time (see the log).
 
     Intune settings:
       Run this script using the logged-on credentials : No (runs as SYSTEM)
@@ -39,7 +42,11 @@
     DesktopSyncDetection.ps1 and DesktopSyncRemediation.ps1.
 
 .NOTES
-    Version : 2.0
+    Version : 2.1
+    2.1 - When the share is not reachable, checks again every 5 minutes for
+          30 minutes before failing with exit 1. Office shortcuts and desktop
+          icons are fixed before the wait. Detection now exits 1 when the
+          share is not reachable, so that this script runs.
     2.0 - Restructured configuration in four sections: Default and user
           desktops, Public desktop, user profile settings, system files.
           Shortcuts go to the Default profile and every user profile desktop
@@ -391,6 +398,15 @@ function Get-UserTargets {
 #endregion Shared functions
 
 # ---------------------------------------------------------------------------
+# Share retry settings
+# ---------------------------------------------------------------------------
+
+# When the share is not reachable: check again every $ShareRetryMinutes, and
+# fail after $ShareWaitMinutes.
+$ShareRetryMinutes = 5
+$ShareWaitMinutes = 30
+
+# ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
@@ -603,66 +619,105 @@ function Sync-DesktopIcon {
     }
 }
 
+# Checks the share every $ShareRetryMinutes until it is reachable or
+# $ShareWaitMinutes have passed. Returns $true or $false.
+function Wait-Share {
+    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $WaitSeconds = $ShareWaitMinutes * 60
+    while ($true) {
+        $Remaining = $WaitSeconds - $Timer.Elapsed.TotalSeconds
+        if ($Remaining -le 0) {
+            return $false
+        }
+        $Sleep = [Math]::Min($ShareRetryMinutes * 60, $Remaining)
+        Start-Sleep -Milliseconds ([int][Math]::Ceiling($Sleep * 1000))
+
+        $Elapsed = [Math]::Round($Timer.Elapsed.TotalMinutes, 1)
+        if (Test-Path -LiteralPath $ShareRoot) {
+            Write-Log "File server share is reachable after $Elapsed minute(s)."
+            return $true
+        }
+        Write-Log "File server share still not reachable after $Elapsed of $ShareWaitMinutes minute(s)." 'WARN'
+    }
+}
+
+# Runs one pass over all sections. Without -IncludeShare, only the items that
+# do not need the share are fixed. User registry hives are unloaded at the
+# end of the pass, so none stay loaded during the wait for the share.
+function Invoke-Sync {
+    param([switch]$IncludeShare)
+    try {
+        # 1. Default and user desktops, 3. user profile settings
+        foreach ($Target in @(Get-UserTargets)) {
+
+            foreach ($Note in @($Target.Notes)) {
+                Write-Log "$($Target.Name): $Note" 'WARN'
+            }
+
+            if ($Target.Desktop) {
+                if ($IncludeShare) {
+                    foreach ($Item in $UserDesktopFiles) {
+                        Sync-ManagedFile (Join-Path $ShareRoot $Item.Source) (Join-Path $Target.Desktop $Item.Path) $null
+                    }
+                }
+                foreach ($Item in $UserDesktopShortcuts) {
+                    Sync-ProgramShortcut (Join-Path $Target.Desktop $Item.Path) (Get-OfficeProgram $Item.Program)
+                }
+            }
+
+            if ($Target.RegistryRoot) {
+                foreach ($Icon in $DesktopIcons) {
+                    Sync-DesktopIcon $Target.RegistryRoot $Icon $Target.Name
+                }
+            }
+        }
+
+        if ($IncludeShare) {
+            # 2. Public desktop
+            foreach ($Item in $PublicDesktopFiles) {
+                Sync-ManagedFile (Join-Path $ShareRoot $Item.Source) (Join-Path $PublicDesktop $Item.Path) $Item.RequirePath
+            }
+
+            # 4. System files
+            foreach ($Item in $SystemFiles) {
+                Sync-ManagedFile (Join-Path $ShareRoot $Item.Source) $Item.Destination $Item.RequirePath
+            }
+        }
+    }
+    catch {
+        Write-Log "Unexpected error: $($_.Exception.Message)" 'ERROR'
+        $script:FailureCount++
+    }
+    finally {
+        Dismount-UserHives
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Remediation
 # ---------------------------------------------------------------------------
 
 Write-Log 'Remediation started.'
 
-$ShareReachable = Test-Path -LiteralPath $ShareRoot
-if (-not $ShareReachable) {
-    Write-Log "File server share is not reachable ($ShareRoot). Only Office shortcuts and desktop icons are fixed." 'WARN'
-}
-
-try {
-    # 1. Default and user desktops, 3. user profile settings
-    foreach ($Target in @(Get-UserTargets)) {
-
-        foreach ($Note in @($Target.Notes)) {
-            Write-Log "$($Target.Name): $Note" 'WARN'
-        }
-
-        if ($Target.Desktop) {
-            if ($ShareReachable) {
-                foreach ($Item in $UserDesktopFiles) {
-                    Sync-ManagedFile (Join-Path $ShareRoot $Item.Source) (Join-Path $Target.Desktop $Item.Path) $null
-                }
-            }
-            foreach ($Item in $UserDesktopShortcuts) {
-                Sync-ProgramShortcut (Join-Path $Target.Desktop $Item.Path) (Get-OfficeProgram $Item.Program)
-            }
-        }
-
-        if ($Target.RegistryRoot) {
-            foreach ($Icon in $DesktopIcons) {
-                Sync-DesktopIcon $Target.RegistryRoot $Icon $Target.Name
-            }
-        }
-    }
-
-    if ($ShareReachable) {
-        # 2. Public desktop
-        foreach ($Item in $PublicDesktopFiles) {
-            Sync-ManagedFile (Join-Path $ShareRoot $Item.Source) (Join-Path $PublicDesktop $Item.Path) $Item.RequirePath
-        }
-
-        # 4. System files
-        foreach ($Item in $SystemFiles) {
-            Sync-ManagedFile (Join-Path $ShareRoot $Item.Source) $Item.Destination $Item.RequirePath
-        }
-    }
-}
-catch {
-    Write-Log "Unexpected error: $($_.Exception.Message)" 'ERROR'
-    $script:FailureCount++
-}
-finally {
-    Dismount-UserHives
-}
-
 $ShareNote = ''
+$ShareReachable = Test-Path -LiteralPath $ShareRoot
+
 if (-not $ShareReachable) {
-    $ShareNote = " File server share not reachable ($ShareRoot), file copies skipped."
+    Write-Log "File server share is not reachable ($ShareRoot). Fixing Office shortcuts and desktop icons, then checking the share every $ShareRetryMinutes minute(s) for $ShareWaitMinutes minute(s)." 'WARN'
+    Invoke-Sync
+    $ShareReachable = Wait-Share
+}
+
+if ($ShareReachable) {
+    # Count only the failures of this full pass. It checks again everything
+    # that the pass before the wait tried to fix.
+    $script:FailureCount = 0
+    Invoke-Sync -IncludeShare
+}
+else {
+    Write-Log "File server share not reachable after $ShareWaitMinutes minute(s) ($ShareRoot). Files were not copied." 'ERROR'
+    $script:FailureCount++
+    $ShareNote = " File server share not reachable after $ShareWaitMinutes minute(s) ($ShareRoot), files not copied."
 }
 
 if ($script:FailureCount -gt 0) {
@@ -672,5 +727,5 @@ if ($script:FailureCount -gt 0) {
 }
 
 Write-Log "Remediation finished: $($script:ChangeCount) change(s), no failures."
-Write-Output "Finished: $($script:ChangeCount) change(s), no failures.$ShareNote"
+Write-Output "Finished: $($script:ChangeCount) change(s), no failures."
 exit 0
