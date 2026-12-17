@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <title>YouTube Ad Blocker - logic test</title>
+    <style>
+        body { font-family: "Segoe UI", sans-serif; margin: 20px; }
+        #fixture button { width: 80px; height: 30px; }
+        .pass { color: #0a7d32; }
+        .fail { color: #c00; font-weight: bold; }
+    </style>
+    <!-- The MAIN-world script loads first, as in the extension (document_start). -->
+    <script src="../content-main.js"></script>
+</head>
+<body>
+    <h1>YouTube Ad Blocker - logic test</h1>
+    <p>Runs content-main.js and content.js against a fake player with a stubbed &lt;video&gt;
+       and a stubbed chrome.storage. It does not load the extension in a browser.</p>
+    <div id="summary">Running...</div>
+    <ol id="results"></ol>
+    <div id="fixture"></div>
+
+    <script src="stubs.js"></script>
+    <link rel="stylesheet" href="../content.css" />
+    <script src="../content.js"></script>
+    <script src="test.js"></script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+/* Hides banner, feed and overlay ads. Every rule is scoped to
+   html:not(.yab-paused) so that pausing in the popup shows them again;
+   content.js sets the yab-paused class. */
+
+html:not(.yab-paused) #player-ads,
+html:not(.yab-paused) #masthead-ad,
+html:not(.yab-paused) ytd-companion-slot-renderer,
+html:not(.yab-paused) .ytd-companion-slot-renderer,
+html:not(.yab-paused) ytd-promoted-sparkles-web-renderer,
+html:not(.yab-paused) ytd-display-ad-renderer,
+html:not(.yab-paused) ytd-ad-slot-renderer,
+html:not(.yab-paused) ytd-in-feed-ad-layout-renderer,
+html:not(.yab-paused) ytd-banner-promo-renderer,
+html:not(.yab-paused) .badge-style-type-ad,
+html:not(.yab-paused) .ytp-ad-overlay-container,
+html:not(.yab-paused) .ytp-ad-overlay-slot,
+html:not(.yab-paused) .ytp-ad-text-overlay,
+html:not(.yab-paused) .ytp-ad-image-overlay {
+    display: none !important;
+}
+
+/* Not hidden on purpose: .ytp-ad-player-overlay. In older player layouts
+   the Skip button sits inside it, and a hidden button cannot be clicked
+   (the original hid it). */
+
+/* While YouTube plays a video ad, show a plain black player instead of the
+   ad picture, its countdown and the yellow ad progress bar. CSS reacts the
+   moment the player gets the ad-showing class, before any script runs, so
+   the ad never flashes on screen.
+   opacity, not display:none: the Skip button keeps its size and position,
+   so content-main.js can still find and click it. The player's own
+   background is black. */
+html:not(.yab-paused) #movie_player.ad-showing video,
+html:not(.yab-paused) #movie_player.ad-showing .video-ads,
+html:not(.yab-paused) #movie_player.ad-showing .ytp-chrome-top,
+html:not(.yab-paused) #movie_player.ad-showing .ytp-chrome-bottom,
+html:not(.yab-paused) #movie_player.ad-showing .ytp-gradient-top,
+html:not(.yab-paused) #movie_player.ad-showing .ytp-gradient-bottom,
+html:not(.yab-paused) #movie_player.ad-interrupting video,
+html:not(.yab-paused) #movie_player.ad-interrupting .video-ads,
+html:not(.yab-paused) #movie_player.ad-interrupting .ytp-chrome-top,
+html:not(.yab-paused) #movie_player.ad-interrupting .ytp-chrome-bottom,
+html:not(.yab-paused) #movie_player.ad-interrupting .ytp-gradient-top,
+html:not(.yab-paused) #movie_player.ad-interrupting .ytp-gradient-bottom {
+    opacity: 0 !important;
+}
+
+/* An in-feed ad leaves an empty grid cell behind unless its wrapper is hidden too. */
+html:not(.yab-paused) ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer) {
+    display: none !important;
+}
